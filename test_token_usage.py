@@ -47,7 +47,7 @@ class UsageTest(unittest.TestCase):
             quotas = codex_quotas(Path(tmp))
             self.assertEqual(len(quotas), 1)
             self.assertEqual(quotas[0].remaining, 0.75)
-            self.assertEqual(quotas[0].name, "Semanal")
+            self.assertEqual(quotas[0].name, "Weekly")
 
     def test_agy_remaining_quota(self):
         payload = {"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [{
@@ -57,7 +57,7 @@ class UsageTest(unittest.TestCase):
         self.assertEqual(len(quotas), 1)
         self.assertEqual(quotas[0].remaining, 0.84)
         self.assertEqual(quotas[0].source, "agy")
-        self.assertEqual(quotas[0].name, "Semanal")
+        self.assertEqual(quotas[0].name, "Weekly")
 
     def test_zero_bar_is_empty(self):
         self.assertEqual(bar(0, 100, 5), "·····")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Panel local de consumo de tokens para Codex y Agy/Antigravity.
+"""Local token usage dashboard for Codex and Agy/Antigravity.
 
-Solo usa la biblioteca estándar y nunca envía datos fuera del equipo.
+Uses only the standard library and never sends usage data off the machine.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ class Usage:
     source: str
     timestamp: datetime
     session: str
-    model: str = "desconocido"
+    model: str = "unknown"
     input: int = 0
     output: int = 0
     cached: int = 0
@@ -73,7 +73,7 @@ def parse_time(value: Any, fallback: datetime | None = None) -> datetime:
 
 
 def metric_dict(raw: dict[str, Any]) -> dict[str, int]:
-    """Normaliza los formatos observados en Codex y UsageMetadata de Gemini."""
+    """Normalize the formats observed in Codex and Gemini UsageMetadata."""
     return {
         "input": number(raw.get("input_tokens", raw.get("inputTokens", raw.get("promptTokenCount")))),
         "output": number(raw.get("output_tokens", raw.get("outputTokens", raw.get("candidatesTokenCount")))),
@@ -100,7 +100,7 @@ def codex_events(root: Path) -> tuple[list[Usage], int, list[str]]:
     errors: list[str] = []
     for path in files:
         session = path.stem
-        model = "desconocido"
+        model = "unknown"
         previous = {key: 0 for key in METRICS}
         try:
             with path.open("r", encoding="utf-8", errors="replace") as handle:
@@ -121,7 +121,7 @@ def codex_events(root: Path) -> tuple[list[Usage], int, list[str]]:
                         continue
                     delta: dict[str, int] = {}
                     for key in METRICS:
-                        # El acumulado puede reiniciarse tras compactar o reanudar una sesión.
+                        # Cumulative counts may reset after compaction or session resumption.
                         delta[key] = current[key] - previous[key] if current[key] >= previous[key] else current[key]
                     previous = current
                     if delta["total"]:
@@ -132,7 +132,7 @@ def codex_events(root: Path) -> tuple[list[Usage], int, list[str]]:
 
 
 def codex_quotas(root: Path) -> list[Quota]:
-    """Obtiene el estado más reciente de los límites guardados por Codex."""
+    """Return the latest rate-limit state stored by Codex."""
     latest: tuple[datetime, dict[str, Any]] | None = None
     files = sorted(root.glob("**/*.jsonl"), key=lambda path: path.stat().st_mtime, reverse=True) if root.exists() else []
     for path in files:
@@ -153,19 +153,19 @@ def codex_quotas(root: Path) -> list[Quota]:
     if not latest:
         return []
     quotas: list[Quota] = []
-    for key, fallback in (("primary", "Límite principal"), ("secondary", "Límite secundario")):
+    for key, fallback in (("primary", "Primary limit"), ("secondary", "Secondary limit")):
         bucket = latest[1].get(key)
         if not isinstance(bucket, dict) or bucket.get("used_percent") is None:
             continue
         minutes = number(bucket.get("window_minutes"))
-        name = "Semanal" if minutes == 10080 else ("5 horas" if minutes == 300 else fallback)
+        name = "Weekly" if minutes == 10080 else ("5 hours" if minutes == 300 else fallback)
         reset = parse_time(bucket.get("resets_at")) if bucket.get("resets_at") else None
         quotas.append(Quota("codex", "Codex", name, max(0.0, 1 - float(bucket["used_percent"]) / 100), reset))
     return quotas
 
 
 def nested_usage(value: Any, context: dict[str, Any] | None = None) -> Iterable[tuple[dict[str, Any], dict[str, Any]]]:
-    """Encuentra UsageMetadata sin contar dos veces objetos anidados."""
+    """Find UsageMetadata without double-counting nested objects."""
     if isinstance(value, dict):
         merged = dict(context or {})
         for key in ("timestamp", "created_at", "createdAt", "time", "model", "modelId", "session_id", "sessionId", "conversation_id", "conversationId"):
@@ -187,7 +187,7 @@ def json_values(line: str) -> Iterable[Any]:
         return
     except json.JSONDecodeError:
         pass
-    # Algunos logs anteponen fecha y nivel al JSON.
+    # Some logs prefix JSON with a timestamp and log level.
     starts = [pos for pos in (line.find("{"), line.find("[")) if pos >= 0]
     if starts:
         try:
@@ -237,7 +237,7 @@ def agy_events(roots: Iterable[Path]) -> tuple[list[Usage], int, list[str]]:
                                 metrics["total"] = metrics["input"] + metrics["output"] + metrics["reasoning"]
                             stamp = parse_time(next((context.get(k) for k in ("timestamp", "created_at", "createdAt", "time") if context.get(k) is not None), None), fallback)
                             session = str(next((context.get(k) for k in ("session_id", "sessionId", "conversation_id", "conversationId") if context.get(k)), path.stem))
-                            model = str(context.get("model") or context.get("modelId") or "desconocido")
+                            model = str(context.get("model") or context.get("modelId") or "unknown")
                             signature = (str(path), session, line_no, metrics["input"], metrics["total"])
                             if signature not in seen and metrics["total"]:
                                 seen.add(signature)
@@ -256,7 +256,7 @@ def parse_agy_quotas(payload: dict[str, Any]) -> list[Quota]:
                 continue
             reset = parse_time(bucket.get("reset_time")) if bucket.get("reset_time") else None
             window = bucket.get("window")
-            name = "Semanal" if window == "weekly" else ("5 horas" if window == "5h" else str(bucket.get("name") or window or "Límite"))
+            name = "Weekly" if window == "weekly" else ("5 hours" if window == "5h" else str(bucket.get("name") or window or "Limit"))
             quotas.append(Quota("agy", str(group.get("name") or "Agy"), name,
                                 max(0.0, min(1.0, float(bucket["remaining_fraction"]))), reset))
     return quotas
@@ -265,20 +265,20 @@ def parse_agy_quotas(payload: dict[str, Any]) -> list[Quota]:
 def agy_quotas() -> tuple[list[Quota], str | None]:
     executable = shutil.which("agy")
     if not executable:
-        return [], "No se encontró el comando agy para consultar la cuota."
+        return [], "The agy command was not found; the current quota could not be retrieved."
     try:
         result = subprocess.run(
             [executable, "-p", "/usage", "--output-format", "json"],
             capture_output=True, text=True, timeout=20, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return [], f"No se pudo consultar la cuota de Agy: {exc}"
+        return [], f"Could not retrieve the Agy quota: {exc}"
     if result.returncode:
-        return [], f"Agy no devolvió su cuota (código {result.returncode})."
+        return [], f"Agy did not return its quota (exit code {result.returncode})."
     try:
         return parse_agy_quotas(json.loads(result.stdout)), None
     except (json.JSONDecodeError, TypeError, ValueError):
-        return [], "Agy devolvió una respuesta de cuota no reconocida."
+        return [], "Agy returned an unrecognized quota response."
 
 
 def totals(events: Iterable[Usage]) -> dict[str, int]:
@@ -298,7 +298,7 @@ def compact(value: float) -> str:
         if abs(value) >= divisor:
             digits = 0 if abs(value) >= divisor * 100 else 1
             return f"{value / divisor:.{digits}f}{suffix}"
-    return f"{value:,.0f}".replace(",", ".")
+    return f"{value:,.0f}"
 
 
 class Theme:
@@ -356,41 +356,41 @@ def render(events: list[Usage], all_events: list[Usage], quotas: list[Quota], da
         by_model[(event.source, event.model)] += event.total
     dates = [start + timedelta(days=i) for i in range(days)]
     series = [daily[d] for d in dates]
-    peak = max(daily, key=daily.get) if daily else None
+    peak = max(daily, key=daily.get) if any(daily.values()) else None
     width = max(72, min(108, shutil.get_terminal_size((96, 24)).columns))
     line = "─" * width
     title = theme.paint("TOKEN PULSE", theme.bold + theme.codex)
-    period = f"{start.strftime('%d %b')} — {today.strftime('%d %b %Y')}  ·  últimos {days} días"
-    out = ["", f"  {title}  {theme.paint('uso local de IA', theme.muted)}", f"  {theme.paint(period, theme.dim)}", line]
-    delta = "sin periodo anterior" if change is None else f"{change:+.1f}% vs. periodo anterior"
+    period = f"{start.strftime('%b %d')} — {today.strftime('%b %d, %Y')}  ·  last {days} {'day' if days == 1 else 'days'}"
+    out = ["", f"  {title}  {theme.paint('local AI usage', theme.muted)}", f"  {theme.paint(period, theme.dim)}", line]
+    delta = "no previous period" if change is None else f"{change:+.1f}% vs. previous period"
     out += [
-        f"  {theme.paint(compact(current_total['total']), theme.bold)} tokens totales    {theme.paint(delta, theme.green if (change or 0) <= 0 else theme.amber)}",
-        f"  {compact(current_total['input'])} entrada  ·  {compact(current_total['output'])} salida  ·  {compact(current_total['cached'])} caché  ·  {compact(current_total['reasoning'])} razonamiento",
-        f"  {sessions} sesiones  ·  {active_days} días activos  ·  {compact(current_total['total'] / max(1, active_days))} tokens/día activo",
+        f"  {theme.paint(compact(current_total['total']), theme.bold)} total tokens    {theme.paint(delta, theme.green if (change or 0) <= 0 else theme.amber)}",
+        f"  {compact(current_total['input'])} input  ·  {compact(current_total['output'])} output  ·  {compact(current_total['cached'])} cached  ·  {compact(current_total['reasoning'])} reasoning",
+        f"  {sessions} sessions  ·  {active_days} active days  ·  {compact(current_total['total'] / max(1, active_days))} tokens/active day",
         "",
-        f"  {theme.paint('EVOLUCIÓN DIARIA', theme.bold)}",
+        f"  {theme.paint('DAILY TREND', theme.bold)}",
         f"  {theme.paint(spark(series), theme.codex)}",
     ]
     if peak:
-        out.append(f"  Pico: {peak.strftime('%d/%m')} con {compact(daily[peak])} tokens")
-    out += ["", f"  {theme.paint('POR HERRAMIENTA', theme.bold)}"]
+        out.append(f"  Peak: {peak.strftime('%m/%d')} with {compact(daily[peak])} tokens")
+    out += ["", f"  {theme.paint('BY TOOL', theme.bold)}"]
     max_source = max(by_source.values(), default=0)
     for source, color in (("codex", theme.codex), ("agy", theme.agy)):
         value = by_source[source]
         percentage = 0 if not current_total["total"] else value * 100 / current_total["total"]
         out.append(f"  {theme.paint(source.upper().ljust(7), color)} {theme.paint(bar(value, max_source), color)}  {compact(value):>7}  {percentage:5.1f}%")
-    out += ["", f"  {theme.paint('CUOTA DISPONIBLE', theme.bold)}"]
+    out += ["", f"  {theme.paint('AVAILABLE QUOTA', theme.bold)}"]
     if quotas:
         for quota in quotas:
             color = theme.codex if quota.source == "codex" else theme.agy
             reset = ""
             if quota.reset_time:
-                reset = f"  reinicia {quota.reset_time.astimezone().strftime('%d/%m %H:%M')}"
+                reset = f"  resets {quota.reset_time.astimezone().strftime('%m/%d %H:%M')}"
             label = f"{quota.group} · {quota.name}"[:43]
             out.append(f"  {pad(theme.paint(label, color), 45)} {bar(round(quota.remaining * 100), 100, 14, '█')}  {quota.remaining:5.1%}{reset}")
     else:
-        out.append(f"  {theme.paint('No hay límites disponibles.', theme.muted)}")
-    out += ["", f"  {theme.paint('MODELOS', theme.bold)}"]
+        out.append(f"  {theme.paint('No quota information available.', theme.muted)}")
+    out += ["", f"  {theme.paint('MODELS', theme.bold)}"]
     top_models = by_model.most_common(6)
     if top_models:
         max_model = top_models[0][1]
@@ -399,32 +399,32 @@ def render(events: list[Usage], all_events: list[Usage], quotas: list[Quota], da
             label = f"{source} · {model}"[:34]
             out.append(f"  {pad(theme.paint(label, color), 36)} {bar(value, max_model, 14)}  {compact(value):>7}")
     else:
-        out.append(f"  {theme.paint('No hay uso en este periodo.', theme.muted)}")
+        out.append(f"  {theme.paint('No usage in this period.', theme.muted)}")
     cache_rate = current_total["cached"] * 100 / current_total["input"] if current_total["input"] else 0
-    out += ["", f"  {theme.paint('EFICIENCIA', theme.bold)}", f"  Caché sobre entrada  {bar(round(cache_rate), 100, 24, '█')}  {cache_rate:.1f}%"]
+    out += ["", f"  {theme.paint('EFFICIENCY', theme.bold)}", f"  Cache-to-input ratio  {bar(round(cache_rate), 100, 24, '█')}  {cache_rate:.1f}%"]
     if not by_source["agy"]:
-        out += ["", f"  {theme.paint('AGY', theme.agy)}  {theme.paint('No expone contadores históricos legibles en esta instalación.', theme.muted)}",
-                f"       {theme.paint('Se analizaron ' + str(scanned['agy']) + ' archivos JSON/log; usa --agy-path para añadir una exportación.', theme.muted)}"]
-    out += [line, f"  {theme.paint('Fuentes: ' + str(scanned['codex']) + ' sesiones Codex · ' + str(scanned['agy']) + ' archivos Agy · historial local', theme.dim)}", ""]
+        out += ["", f"  {theme.paint('AGY', theme.agy)}  {theme.paint('No readable historical counters are exposed by this installation.', theme.muted)}",
+                f"       {theme.paint(str(scanned['agy']) + ' JSON/log files scanned; use --agy-path to add an export.', theme.muted)}"]
+    out += [line, f"  {theme.paint('Sources: ' + str(scanned['codex']) + ' Codex sessions · ' + str(scanned['agy']) + ' Agy files · local history', theme.dim)}", ""]
     return "\n".join(out)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Dashboard local de tokens de Codex y Agy")
-    parser.add_argument("--days", type=int, default=30, help="periodo visible (por defecto: 30)")
-    parser.add_argument("--all", action="store_true", help="mostrar todo el historial")
-    parser.add_argument("--json", action="store_true", help="emitir los eventos normalizados como JSON")
-    parser.add_argument("--no-color", action="store_true", help="desactivar colores ANSI")
-    parser.add_argument("--codex-path", type=Path, default=Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser() / "sessions")
-    parser.add_argument("--agy-path", type=Path, action="append", default=[], help="ruta adicional a JSON/JSONL/log de Agy")
-    parser.add_argument("--no-live-quota", action="store_true", help="no consultar la cuota actual de Agy")
+    parser = argparse.ArgumentParser(description="Local Codex and Agy token dashboard")
+    parser.add_argument("--days", type=int, default=30, help="visible period (default: 30)")
+    parser.add_argument("--all", action="store_true", help="show all available history")
+    parser.add_argument("--json", action="store_true", help="output normalized events as JSON")
+    parser.add_argument("--no-color", action="store_true", help="disable ANSI colors")
+    parser.add_argument("--codex-path", type=Path, default=Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser() / "sessions", help="alternative Codex sessions directory")
+    parser.add_argument("--agy-path", type=Path, action="append", default=[], help="additional Agy JSON/JSONL/log path")
+    parser.add_argument("--no-live-quota", action="store_true", help="do not retrieve the current Agy quota")
     return parser
 
 
 def main() -> int:
     args = build_parser().parse_args()
     if args.days < 1:
-        print("--days debe ser mayor que cero", file=sys.stderr)
+        print("--days must be greater than zero", file=sys.stderr)
         return 2
     default_agy = [
         Path("~/.agy").expanduser(), Path("~/.antigravity").expanduser(), Path("~/.config/agy").expanduser(),
@@ -460,9 +460,9 @@ def main() -> int:
     color = not args.no_color and (sys.stdout.isatty() or os.environ.get("FORCE_COLOR") == "1") and os.environ.get("NO_COLOR") is None
     print(render(events, events, quotas, args.days, {"codex": codex_files, "agy": agy_files}, Theme(color)))
     if codex_errors or agy_errors:
-        print(f"Aviso: no se pudieron leer {len(codex_errors) + len(agy_errors)} archivos.", file=sys.stderr)
+        print(f"Warning: could not read {len(codex_errors) + len(agy_errors)} files.", file=sys.stderr)
     if quota_warning:
-        print(f"Aviso: {quota_warning}", file=sys.stderr)
+        print(f"Warning: {quota_warning}", file=sys.stderr)
     return 0
 
 
