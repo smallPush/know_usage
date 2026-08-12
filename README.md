@@ -1,0 +1,74 @@
+# Token Pulse
+
+Local, visual, dependency-free dashboard for monitoring **Codex** and **Agy / Antigravity** token usage.
+
+## Requirements
+
+- Python 3.10 or later. There are no dependencies to install.
+- A local Codex session, used to read `~/.codex/sessions`.
+- To retrieve the current Agy quota, an installed and authenticated `agy` command.
+
+```bash
+./token_usage.py
+./token_usage.py --days 7
+./token_usage.py --all
+./token_usage.py --json > usage.json
+```
+
+It displays the available quota and its next reset, as well as input, output, cache, and reasoning totals; comparison with the previous period; daily trends; peak usage; sessions; models; and usage by tool. Colors are enabled when running in a terminal.
+
+## Data Sources
+
+- **Codex:** reads `~/.codex/sessions/**/*.jsonl`. It calculates increments from cumulative counters to avoid counting tokens twice and retrieves the latest remaining quota.
+- **Agy:** retrieves its weekly and five-hour quotas with `agy -p /usage`, and searches for `UsageMetadata` in its JSON, JSONL, and log files under `~/.gemini/antigravity-cli` and Antigravity. Add an export with `--agy-path PATH`.
+
+Agy/Antigravity does not always store historical counters in a readable local format. In that case, the dashboard reports them as "not exposed"; it does not estimate tokens from character counts because that would be inaccurate.
+
+History is processed locally, and the script does not read message contents. The quota request runs the official `agy` command, which contacts its service; use `--no-live-quota` to prevent that connection.
+
+## Credentials
+
+This repository does not use a `.env` file, API keys, or project-specific secrets. Credentials are managed by the official clients:
+
+```bash
+# Sign in with the client you use before running the dashboard.
+codex login
+agy login
+```
+
+Do not commit session directories, tokens, or exports containing sensitive data. To inspect local history without invoking Agy:
+
+```bash
+./token_usage.py --no-live-quota
+```
+
+The remote is already configured over SSH as `git@github.com:smallPush/know_usage.git`. Configure an SSH key in GitHub once:
+
+```bash
+ssh-keygen -t ed25519 -C "your-email@example.com"
+ssh-add ~/.ssh/id_ed25519
+```
+
+Add the contents of `~/.ssh/id_ed25519.pub` in GitHub under **Settings > SSH and GPG keys > New SSH key**. Verify access and publish the changes:
+
+```bash
+ssh -T git@github.com
+git status
+git add README.md token_usage.py test_token_usage.py
+git commit -m "Add Codex and Agy quotas"
+git push origin main
+```
+
+If the current branch is not `main`, replace the last command with `git push origin "$(git branch --show-current)"`.
+
+## Options
+
+```text
+--days N          Visible period (30 days by default)
+--all             All available history
+--json            Structured export
+--no-color        Output without ANSI colors
+--codex-path DIR  Alternative Codex sessions directory
+--agy-path PATH   Additional Agy file or directory (repeatable)
+--no-live-quota   Do not retrieve the current Agy quota
+```
