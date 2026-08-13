@@ -28,7 +28,8 @@ function renderQuotas(quotas) {
   $("#quotas").innerHTML = quotas.map((quota) => {
     const value = Math.round(quota.remaining * 100);
     const reset = quota.reset_time ? `Resets ${dateTime.format(new Date(quota.reset_time))}` : "Reset time unavailable";
-    return `<div class="quota ${quota.source === "agy" ? "agy" : ""}><div class="quota-title"><b>${escapeHtml(quota.group)} · ${escapeHtml(quota.name)}</b><span>${value}%</span></div><div class="track"><i style="width:${value}%"></i></div><small>${reset}</small></div>`;
+    const observed = quota.observed_at ? ` · Updated ${dateTime.format(new Date(quota.observed_at))}` : "";
+    return `<div class="quota ${quota.source === "agy" ? "agy" : ""}><div class="quota-title"><b>${escapeHtml(quota.group)} · ${escapeHtml(quota.name)}</b><span>${value}% available</span></div><div class="track"><i style="width:${value}%"></i></div><small>${100 - value}% used · ${reset}${observed}</small></div>`;
   }).join("") || `<p class="empty">No quota information available.</p>`;
 }
 

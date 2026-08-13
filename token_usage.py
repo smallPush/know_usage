@@ -44,6 +44,7 @@ class Quota:
     name: str
     remaining: float
     reset_time: datetime | None = None
+    observed_at: datetime | None = None
 
 
 def number(value: Any) -> int:
@@ -160,7 +161,8 @@ def codex_quotas(root: Path) -> list[Quota]:
         minutes = number(bucket.get("window_minutes"))
         name = "Weekly" if minutes == 10080 else ("5 hours" if minutes == 300 else fallback)
         reset = parse_time(bucket.get("resets_at")) if bucket.get("resets_at") else None
-        quotas.append(Quota("codex", "Codex", name, max(0.0, 1 - float(bucket["used_percent"]) / 100), reset))
+        remaining = max(0.0, min(1.0, 1 - float(bucket["used_percent"]) / 100))
+        quotas.append(Quota("codex", "Codex", name, remaining, reset, latest[0]))
     return quotas
 
 
@@ -362,7 +364,14 @@ def usage_payload(events: list[Usage], quotas: list[Quota], days: int, scanned: 
         "daily": [{"date": (start + timedelta(days=index)).isoformat(), "total": daily[start + timedelta(days=index)]} for index in range(days)],
         "by_source": dict(sources),
         "models": [{"source": source, "model": model, "total": value} for (source, model), value in models.most_common(6)],
-        "quotas": [{**asdict(quota), "reset_time": quota.reset_time.isoformat() if quota.reset_time else None} for quota in quotas],
+        "quotas": [
+            {
+                **asdict(quota),
+                "reset_time": quota.reset_time.isoformat() if quota.reset_time else None,
+                "observed_at": quota.observed_at.isoformat() if quota.observed_at else None,
+            }
+            for quota in quotas
+        ],
         "events": [{**asdict(event), "timestamp": event.timestamp.isoformat()} for event in selected],
         "warnings": warnings,
     }
@@ -419,7 +428,11 @@ def render(events: list[Usage], all_events: list[Usage], quotas: list[Quota], da
             if quota.reset_time:
                 reset = f"  resets {quota.reset_time.astimezone().strftime('%m/%d %H:%M')}"
             label = f"{quota.group} · {quota.name}"[:43]
-            out.append(f"  {pad(theme.paint(label, color), 45)} {bar(round(quota.remaining * 100), 100, 14, '█')}  {quota.remaining:5.1%}{reset}")
+            observed = ""
+            if quota.observed_at:
+                observed = f"  updated {quota.observed_at.astimezone().strftime('%m/%d %H:%M')}"
+            used = 1 - quota.remaining
+            out.append(f"  {pad(theme.paint(label, color), 45)} {bar(round(quota.remaining * 100), 100, 14, '█')}  {quota.remaining:5.1%} available · {used:.1%} used{reset}{observed}")
     else:
         out.append(f"  {theme.paint('No quota information available.', theme.muted)}")
     out += ["", f"  {theme.paint('MODELS', theme.bold)}"]

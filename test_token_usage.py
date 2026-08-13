@@ -48,6 +48,7 @@ class UsageTest(unittest.TestCase):
             self.assertEqual(len(quotas), 1)
             self.assertEqual(quotas[0].remaining, 0.75)
             self.assertEqual(quotas[0].name, "Weekly")
+            self.assertEqual(quotas[0].observed_at, datetime(2026, 8, 11, 10, tzinfo=timezone.utc))
 
     def test_agy_remaining_quota(self):
         payload = {"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [{
@@ -74,6 +75,14 @@ class UsageTest(unittest.TestCase):
         self.assertEqual(payload["by_source"], {"codex": 100, "agy": 50})
         self.assertEqual(len(payload["daily"]), 7)
         self.assertEqual(payload["models"][0]["model"], "gpt-test")
+
+    def test_usage_payload_serializes_quota_observation(self):
+        from token_usage import Quota
+
+        observed = datetime(2026, 8, 11, 10, tzinfo=timezone.utc)
+        payload = usage_payload([], [Quota("codex", "Codex", "Weekly", 0.94, observed_at=observed)], 1,
+                                {"codex": 1, "agy": 0}, [])
+        self.assertEqual(payload["quotas"][0]["observed_at"], "2026-08-11T10:00:00+00:00")
 
 
 if __name__ == "__main__":
