@@ -1,10 +1,10 @@
 import json
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from token_usage import agy_events, bar, codex_events, codex_quotas, metric_dict, parse_agy_quotas, totals
+from token_usage import Usage, agy_events, bar, codex_events, codex_quotas, metric_dict, parse_agy_quotas, totals, usage_payload
 
 
 class UsageTest(unittest.TestCase):
@@ -61,6 +61,19 @@ class UsageTest(unittest.TestCase):
 
     def test_zero_bar_is_empty(self):
         self.assertEqual(bar(0, 100, 5), "·····")
+
+    def test_usage_payload_builds_dashboard_aggregates(self):
+        now = datetime.now().astimezone()
+        events = [
+            Usage("codex", now, "s1", "gpt-test", input=80, output=20, cached=40, total=100),
+            Usage("agy", now - timedelta(days=1), "s2", "gemini-test", input=40, output=10, total=50),
+        ]
+        payload = usage_payload(events, [], 7, {"codex": 1, "agy": 1}, [])
+        self.assertEqual(payload["totals"]["total"], 150)
+        self.assertEqual(payload["sessions"], 2)
+        self.assertEqual(payload["by_source"], {"codex": 100, "agy": 50})
+        self.assertEqual(len(payload["daily"]), 7)
+        self.assertEqual(payload["models"][0]["model"], "gpt-test")
 
 
 if __name__ == "__main__":

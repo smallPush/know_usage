@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Token Pulse</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="aurora aurora-cyan"></div>
+  <div class="aurora aurora-pink"></div>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand-mark"><span></span><span></span><span></span></div>
+      <div class="terminal-title">token_usage.py <span>--web</span></div>
+      <button class="refresh" id="refresh" type="button" aria-label="Refresh usage data">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.34 5.66M20 4v7h-7"/></svg>
+        <span>Refresh</span>
+      </button>
+    </header>
+
+    <div class="dashboard">
+      <section class="main-panel">
+        <div class="title-row">
+          <div><h1>Token Pulse</h1><p>Local AI usage</p></div>
+          <select id="days" aria-label="Visible period">
+            <option value="7">Last 7 days</option>
+            <option value="30" selected>Last 30 days</option>
+            <option value="90">Last 90 days</option>
+          </select>
+        </div>
+        <p class="period" id="period">Loading local history...</p>
+
+        <div class="hero-metric">
+          <strong id="total">—</strong>
+          <span>total tokens</span>
+          <em id="change">syncing</em>
+        </div>
+        <div class="metric-line" id="breakdown"></div>
+        <div class="metric-line" id="activity"></div>
+
+        <section class="section chart-section">
+          <div class="section-heading"><h2>Daily trend</h2><span id="peak"></span></div>
+          <div class="chart" id="chart" aria-label="Daily token usage chart"></div>
+        </section>
+
+        <div class="lower-grid">
+          <section class="section">
+            <h2>By tool</h2>
+            <div id="tools" class="tool-list"></div>
+          </section>
+          <section class="section">
+            <h2>Top models</h2>
+            <div id="models" class="model-list"></div>
+          </section>
+        </div>
+      </section>
+
+      <aside class="side-panel">
+        <div class="side-heading"><span>This period</span><i id="status-dot"></i></div>
+        <div class="capacity">
+          <label>Capacity used</label>
+          <strong id="side-total">—</strong>
+        </div>
+        <div class="quota-heading">Available quota</div>
+        <div id="quotas" class="quota-list"></div>
+        <div class="divider"></div>
+        <div class="efficiency">
+          <label>Cache-to-input</label>
+          <strong id="cache-rate">—</strong>
+        </div>
+        <div class="sync-card">
+          <span>Last sync</span>
+          <strong id="last-sync">Waiting for data</strong>
+          <small id="sources"></small>
+        </div>
+      </aside>
+    </div>
+    <footer><span>History stays on this machine</span><span id="warning"></span></footer>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

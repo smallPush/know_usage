@@ -15,6 +15,24 @@ Local, visual, dependency-free dashboard for monitoring **Codex** and **Agy / An
 ./token_usage.py --json > usage.json
 ```
 
+## Web Dashboard
+
+Launch the visual dashboard and open it at `http://127.0.0.1:8765`:
+
+```bash
+./web_dashboard.py
+```
+
+The dashboard recreates the dark Token Pulse interface with daily usage, tool and model breakdowns, available quotas, and cache efficiency. Use **Refresh** to rescan local history and retrieve the latest quotas without reloading the page. Changing the visible period also refreshes the data.
+
+```bash
+./web_dashboard.py --no-open          # Do not open the browser automatically
+./web_dashboard.py --host 0.0.0.0     # Make it available on the local network
+./web_dashboard.py --port 9000        # Use a different port
+```
+
+The server binds to `127.0.0.1` by default. Only expose it on a trusted network because the dashboard contains local usage metadata.
+
 It displays the available quota and its next reset, as well as input, output, cache, and reasoning totals; comparison with the previous period; daily trends; peak usage; sessions; models; and usage by tool. Colors are enabled when running in a terminal.
 
 ## Data Sources

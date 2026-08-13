@@ -336,6 +336,38 @@ def spark(values: list[int]) -> str:
     return "".join(chars[0 if maximum == 0 else round((len(chars) - 1) * value / maximum)] for value in values)
 
 
+def usage_payload(events: list[Usage], quotas: list[Quota], days: int, scanned: dict[str, int], warnings: list[str]) -> dict[str, Any]:
+    today = datetime.now().astimezone().date()
+    start = today - timedelta(days=days - 1)
+    previous_start = start - timedelta(days=days)
+    selected = [event for event in events if start <= local_day(event.timestamp) <= today]
+    previous = [event for event in events if previous_start <= local_day(event.timestamp) < start]
+    selected_totals = totals(selected)
+    previous_total = totals(previous)["total"]
+    daily: dict[date, int] = defaultdict(int)
+    sources: Counter[str] = Counter()
+    models: Counter[tuple[str, str]] = Counter()
+    for event in selected:
+        daily[local_day(event.timestamp)] += event.total
+        sources[event.source] += event.total
+        models[(event.source, event.model)] += event.total
+    return {
+        "generated_at": datetime.now().astimezone().isoformat(),
+        "period": {"start": start.isoformat(), "end": today.isoformat(), "days": days},
+        "sources": {"codex_files": scanned["codex"], "agy_files": scanned["agy"]},
+        "totals": selected_totals,
+        "change_percent": None if not previous_total else (selected_totals["total"] - previous_total) * 100 / previous_total,
+        "sessions": len({(event.source, event.session) for event in selected}),
+        "active_days": len({local_day(event.timestamp) for event in selected}),
+        "daily": [{"date": (start + timedelta(days=index)).isoformat(), "total": daily[start + timedelta(days=index)]} for index in range(days)],
+        "by_source": dict(sources),
+        "models": [{"source": source, "model": model, "total": value} for (source, model), value in models.most_common(6)],
+        "quotas": [{**asdict(quota), "reset_time": quota.reset_time.isoformat() if quota.reset_time else None} for quota in quotas],
+        "events": [{**asdict(event), "timestamp": event.timestamp.isoformat()} for event in selected],
+        "warnings": warnings,
+    }
+
+
 def render(events: list[Usage], all_events: list[Usage], quotas: list[Quota], days: int, scanned: dict[str, int], theme: Theme) -> str:
     today = datetime.now().astimezone().date()
     start = today - timedelta(days=days - 1)
@@ -443,18 +475,8 @@ def main() -> int:
         first = min(local_day(e.timestamp) for e in events)
         args.days = max(1, (datetime.now().astimezone().date() - first).days + 1)
     if args.json:
-        today = datetime.now().astimezone().date()
-        start = today - timedelta(days=args.days - 1)
-        selected = [event for event in events if start <= local_day(event.timestamp) <= today]
-        payload = {
-            "generated_at": datetime.now().astimezone().isoformat(),
-            "period": {"start": start.isoformat(), "end": today.isoformat(), "days": args.days},
-            "sources": {"codex_files": codex_files, "agy_files": agy_files},
-            "totals": totals(selected),
-            "quotas": [{**asdict(q), "reset_time": q.reset_time.isoformat() if q.reset_time else None} for q in quotas],
-            "events": [{**asdict(e), "timestamp": e.timestamp.isoformat()} for e in selected],
-            "warnings": [*codex_errors, *agy_errors, *([quota_warning] if quota_warning else [])],
-        }
+        payload = usage_payload(events, quotas, args.days, {"codex": codex_files, "agy": agy_files},
+                                [*codex_errors, *agy_errors, *([quota_warning] if quota_warning else [])])
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     color = not args.no_color and (sys.stdout.isatty() or os.environ.get("FORCE_COLOR") == "1") and os.environ.get("NO_COLOR") is None
