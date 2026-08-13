@@ -35,6 +35,20 @@ The server binds to `127.0.0.1` by default. Only expose it on a trusted network 
 
 It displays the available quota and its next reset, as well as input, output, cache, and reasoning totals; comparison with the previous period; daily trends; peak usage; sessions; models; and usage by tool. Colors are enabled when running in a terminal.
 
+## OpenCode Command
+
+This repository includes `.opencode/commands/usage.md`, which adds a project-level `/usage` command to OpenCode. OpenCode discovers it automatically when launched from this repository.
+
+Quit and restart OpenCode after cloning the repository or adding the command, then run:
+
+```text
+/usage
+```
+
+The command runs `./token_usage.py --days 1 --no-color` and displays the current Codex and Agy usage report in the conversation. OpenCode does not currently support adding custom persistent blocks to its sidebar.
+
+To add the command to another project, copy `.opencode/commands/usage.md` into that project's `.opencode/commands/` directory and adjust the script path in the command if `token_usage.py` is stored elsewhere.
+
 ## Data Sources
 
 - **Codex:** reads `~/.codex/sessions/**/*.jsonl`. It calculates increments from cumulative counters to avoid counting tokens twice and retrieves the latest remaining quota.
