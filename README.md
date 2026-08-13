@@ -104,3 +104,7 @@ If the current branch is not `main`, replace the last command with `git push ori
 --agy-path PATH   Additional Agy file or directory (repeatable)
 --no-live-quota   Do not retrieve the current Agy quota
 ```
+
+## License
+
+Token Pulse is open source software licensed under the [MIT License](LICENSE).
