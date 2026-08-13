@@ -11,7 +11,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from token_usage import agy_events, agy_quotas, codex_events, codex_quotas, usage_payload
+from token_usage import agy_events, agy_quotas, codex_events, codex_live_quotas, codex_quotas, usage_payload
 
 
 ROOT = Path(__file__).resolve().parent
@@ -31,11 +31,18 @@ def collect_usage(days: int, live_quota: bool = True) -> dict:
     codex, codex_files, codex_errors = codex_events(codex_path)
     agy, agy_files, agy_errors = agy_events(DEFAULT_AGY_PATHS)
     quotas = codex_quotas(codex_path)
-    quota_warning = None
+    quota_warnings = []
     if live_quota:
-        live_quotas, quota_warning = agy_quotas()
-        quotas.extend(live_quotas)
-    warnings = [*codex_errors, *agy_errors, *([quota_warning] if quota_warning else [])]
+        live_codex, codex_quota_warning = codex_live_quotas()
+        if live_codex:
+            quotas = live_codex
+        if codex_quota_warning:
+            quota_warnings.append(codex_quota_warning)
+        live_agy, agy_quota_warning = agy_quotas()
+        quotas.extend(live_agy)
+        if agy_quota_warning:
+            quota_warnings.append(agy_quota_warning)
+    warnings = [*codex_errors, *agy_errors, *quota_warnings]
     events = sorted([*codex, *agy], key=lambda event: event.timestamp)
     payload = usage_payload(events, quotas, days, {"codex": codex_files, "agy": agy_files}, warnings)
     payload.pop("events")

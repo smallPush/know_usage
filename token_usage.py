@@ -17,6 +17,8 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from selectors import DefaultSelector, EVENT_READ
+from time import monotonic
 from typing import Any, Iterable
 
 
@@ -164,6 +166,77 @@ def codex_quotas(root: Path) -> list[Quota]:
         remaining = max(0.0, min(1.0, 1 - float(bucket["used_percent"]) / 100))
         quotas.append(Quota("codex", "Codex", name, remaining, reset, latest[0]))
     return quotas
+
+
+def parse_codex_live_quotas(value: dict[str, Any]) -> list[Quota]:
+    """Normalize the live account/rateLimits/read app-server response."""
+    limits = value.get("rateLimits") or {}
+    observed = datetime.now(timezone.utc)
+    quotas: list[Quota] = []
+    for key, fallback in (("primary", "Primary limit"), ("secondary", "Secondary limit")):
+        bucket = limits.get(key)
+        if not isinstance(bucket, dict) or bucket.get("usedPercent") is None:
+            continue
+        minutes = number(bucket.get("windowDurationMins"))
+        name = "Weekly" if minutes == 10080 else ("5 hours" if minutes == 300 else fallback)
+        reset = parse_time(bucket.get("resetsAt")) if bucket.get("resetsAt") else None
+        used = max(0.0, min(1.0, float(bucket["usedPercent"]) / 100))
+        quotas.append(Quota("codex", "Codex", name, 1 - used, reset, observed))
+    return quotas
+
+
+def codex_live_quotas(timeout: float = 8) -> tuple[list[Quota], str | None]:
+    """Retrieve the current Codex quota through its local app-server protocol."""
+    executable = shutil.which("codex")
+    if not executable:
+        return [], "The codex command was not found; using its last local quota snapshot."
+    process: subprocess.Popen[str] | None = None
+    selector = DefaultSelector()
+    try:
+        process = subprocess.Popen(
+            [executable, "app-server", "--stdio"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, bufsize=1,
+        )
+        if process.stdin is None or process.stdout is None:
+            raise OSError("app-server pipes are unavailable")
+        selector.register(process.stdout, EVENT_READ)
+        process.stdin.write(json.dumps({
+            "id": 1,
+            "method": "initialize",
+            "params": {"clientInfo": {"name": "know_usage", "version": "1"}},
+        }) + "\n")
+        process.stdin.flush()
+        deadline = monotonic() + timeout
+        initialized = False
+        while monotonic() < deadline:
+            if not selector.select(max(0, deadline - monotonic())):
+                break
+            line = process.stdout.readline()
+            if not line:
+                break
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if message.get("id") == 1 and not initialized:
+                initialized = True
+                process.stdin.write(json.dumps({"method": "initialized"}) + "\n")
+                process.stdin.write(json.dumps({"id": 2, "method": "account/rateLimits/read"}) + "\n")
+                process.stdin.flush()
+            elif message.get("id") == 2:
+                if message.get("error"):
+                    return [], f"Codex could not retrieve its live quota: {message['error']}"
+                quotas = parse_codex_live_quotas(message.get("result") or {})
+                return (quotas, None) if quotas else ([], "Codex returned no live quota; using its last local snapshot.")
+        return [], "The Codex live quota request timed out; using its last local snapshot."
+    except (OSError, BrokenPipeError) as exc:
+        return [], f"Could not retrieve the Codex live quota ({exc}); using its last local snapshot."
+    finally:
+        selector.close()
+        if process is not None:
+            process.kill()
+            process.wait()
 
 
 def nested_usage(value: Any, context: dict[str, Any] | None = None) -> Iterable[tuple[dict[str, Any], dict[str, Any]]]:
@@ -420,7 +493,7 @@ def render(events: list[Usage], all_events: list[Usage], quotas: list[Quota], da
         value = by_source[source]
         percentage = 0 if not current_total["total"] else value * 100 / current_total["total"]
         out.append(f"  {theme.paint(source.upper().ljust(7), color)} {theme.paint(bar(value, max_source), color)}  {compact(value):>7}  {percentage:5.1f}%")
-    out += ["", f"  {theme.paint('AVAILABLE QUOTA', theme.bold)}"]
+    out += ["", f"  {theme.paint('QUOTA USAGE', theme.bold)}"]
     if quotas:
         for quota in quotas:
             color = theme.codex if quota.source == "codex" else theme.agy
@@ -432,7 +505,7 @@ def render(events: list[Usage], all_events: list[Usage], quotas: list[Quota], da
             if quota.observed_at:
                 observed = f"  updated {quota.observed_at.astimezone().strftime('%m/%d %H:%M')}"
             used = 1 - quota.remaining
-            out.append(f"  {pad(theme.paint(label, color), 45)} {bar(round(quota.remaining * 100), 100, 14, '█')}  {quota.remaining:5.1%} available · {used:.1%} used{reset}{observed}")
+            out.append(f"  {pad(theme.paint(label, color), 45)} {bar(round(used * 100), 100, 14, '█')}  {used:5.1%} used · {quota.remaining:.1%} available{reset}{observed}")
     else:
         out.append(f"  {theme.paint('No quota information available.', theme.muted)}")
     out += ["", f"  {theme.paint('MODELS', theme.bold)}"]
@@ -462,7 +535,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-color", action="store_true", help="disable ANSI colors")
     parser.add_argument("--codex-path", type=Path, default=Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser() / "sessions", help="alternative Codex sessions directory")
     parser.add_argument("--agy-path", type=Path, action="append", default=[], help="additional Agy JSON/JSONL/log path")
-    parser.add_argument("--no-live-quota", action="store_true", help="do not retrieve the current Agy quota")
+    parser.add_argument("--no-live-quota", action="store_true", help="use stored quota snapshots instead of retrieving current quotas")
     return parser
 
 
@@ -479,25 +552,32 @@ def main() -> int:
     codex, codex_files, codex_errors = codex_events(args.codex_path)
     agy, agy_files, agy_errors = agy_events([*default_agy, *args.agy_path])
     quotas = codex_quotas(args.codex_path)
-    quota_warning = None
+    quota_warnings: list[str] = []
     if not args.no_live_quota:
-        live_quotas, quota_warning = agy_quotas()
-        quotas.extend(live_quotas)
+        live_codex, codex_quota_warning = codex_live_quotas()
+        if live_codex:
+            quotas = live_codex
+        if codex_quota_warning:
+            quota_warnings.append(codex_quota_warning)
+        live_agy, agy_quota_warning = agy_quotas()
+        quotas.extend(live_agy)
+        if agy_quota_warning:
+            quota_warnings.append(agy_quota_warning)
     events = sorted([*codex, *agy], key=lambda event: event.timestamp)
     if args.all and events:
         first = min(local_day(e.timestamp) for e in events)
         args.days = max(1, (datetime.now().astimezone().date() - first).days + 1)
     if args.json:
         payload = usage_payload(events, quotas, args.days, {"codex": codex_files, "agy": agy_files},
-                                [*codex_errors, *agy_errors, *([quota_warning] if quota_warning else [])])
+                                [*codex_errors, *agy_errors, *quota_warnings])
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     color = not args.no_color and (sys.stdout.isatty() or os.environ.get("FORCE_COLOR") == "1") and os.environ.get("NO_COLOR") is None
     print(render(events, events, quotas, args.days, {"codex": codex_files, "agy": agy_files}, Theme(color)))
     if codex_errors or agy_errors:
         print(f"Warning: could not read {len(codex_errors) + len(agy_errors)} files.", file=sys.stderr)
-    if quota_warning:
-        print(f"Warning: {quota_warning}", file=sys.stderr)
+    for warning in quota_warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
     return 0
 
 

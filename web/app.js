@@ -26,10 +26,10 @@ function rows(values, type) {
 
 function renderQuotas(quotas) {
   $("#quotas").innerHTML = quotas.map((quota) => {
-    const value = Math.round(quota.remaining * 100);
+    const remaining = Math.round(quota.remaining * 100);
+    const used = 100 - remaining;
     const reset = quota.reset_time ? `Resets ${dateTime.format(new Date(quota.reset_time))}` : "Reset time unavailable";
-    const observed = quota.observed_at ? ` · Updated ${dateTime.format(new Date(quota.observed_at))}` : "";
-    return `<div class="quota ${quota.source === "agy" ? "agy" : ""}><div class="quota-title"><b>${escapeHtml(quota.group)} · ${escapeHtml(quota.name)}</b><span>${value}% available</span></div><div class="track"><i style="width:${value}%"></i></div><small>${100 - value}% used · ${reset}${observed}</small></div>`;
+    return `<div class="quota ${quota.source === "agy" ? "agy" : ""}><div class="quota-title"><b>${escapeHtml(quota.group)} <span aria-hidden="true">·</span> ${escapeHtml(quota.name)}</b><strong>${used}% <small>used</small></strong></div><div class="track" role="meter" aria-label="${escapeHtml(quota.group)} ${escapeHtml(quota.name)} usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${used}"><i style="width:${used}%"></i></div><div class="quota-meta"><span>${remaining}% available</span><span>${reset}</span>${quota.observed_at ? `<span>Updated ${dateTime.format(new Date(quota.observed_at))}</span>` : ""}</div></div>`;
   }).join("") || `<p class="empty">No quota information available.</p>`;
 }
 

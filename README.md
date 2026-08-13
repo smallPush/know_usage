@@ -51,7 +51,7 @@ To add the command to another project, copy `.opencode/commands/usage.md` into t
 
 ## Data Sources
 
-- **Codex:** reads `~/.codex/sessions/**/*.jsonl`. It calculates increments from cumulative counters to avoid counting tokens twice and shows the latest recorded quota snapshot, including its observation time. The percentage is labeled as available and accompanied by the used percentage.
+- **Codex:** reads `~/.codex/sessions/**/*.jsonl`. It calculates increments from cumulative counters to avoid counting tokens twice and retrieves the current quota through the local Codex app server, falling back to the latest recorded snapshot if that request fails. Quota percentages and bars show usage; the available percentage is secondary.
 - **Agy:** retrieves its weekly and five-hour quotas with `agy -p /usage`, and searches for `UsageMetadata` in its JSON, JSONL, and log files under `~/.gemini/antigravity-cli` and Antigravity. Add an export with `--agy-path PATH`.
 
 Agy/Antigravity does not always store historical counters in a readable local format. In that case, the dashboard reports them as "not exposed"; it does not estimate tokens from character counts because that would be inaccurate.

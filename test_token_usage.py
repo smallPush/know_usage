@@ -4,7 +4,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from token_usage import Usage, agy_events, bar, codex_events, codex_quotas, metric_dict, parse_agy_quotas, totals, usage_payload
+from token_usage import Quota, Theme, Usage, agy_events, bar, codex_events, codex_quotas, metric_dict, parse_agy_quotas, parse_codex_live_quotas, render, totals, usage_payload
 
 
 class UsageTest(unittest.TestCase):
@@ -50,6 +50,14 @@ class UsageTest(unittest.TestCase):
             self.assertEqual(quotas[0].name, "Weekly")
             self.assertEqual(quotas[0].observed_at, datetime(2026, 8, 11, 10, tzinfo=timezone.utc))
 
+    def test_codex_live_quota_response(self):
+        quotas = parse_codex_live_quotas({"rateLimits": {"primary": {
+            "usedPercent": 8, "windowDurationMins": 10080, "resetsAt": 1787217378,
+        }}})
+        self.assertEqual(len(quotas), 1)
+        self.assertEqual(quotas[0].remaining, 0.92)
+        self.assertEqual(quotas[0].name, "Weekly")
+
     def test_agy_remaining_quota(self):
         payload = {"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [{
             "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.84, "reset_time": "2026-08-12T22:23:59Z"
@@ -77,12 +85,15 @@ class UsageTest(unittest.TestCase):
         self.assertEqual(payload["models"][0]["model"], "gpt-test")
 
     def test_usage_payload_serializes_quota_observation(self):
-        from token_usage import Quota
-
         observed = datetime(2026, 8, 11, 10, tzinfo=timezone.utc)
         payload = usage_payload([], [Quota("codex", "Codex", "Weekly", 0.94, observed_at=observed)], 1,
                                 {"codex": 1, "agy": 0}, [])
         self.assertEqual(payload["quotas"][0]["observed_at"], "2026-08-11T10:00:00+00:00")
+
+    def test_render_uses_consumed_quota_as_primary_percentage(self):
+        output = render([], [], [Quota("codex", "Codex", "Weekly", 0.90)], 1,
+                        {"codex": 0, "agy": 0}, Theme(False))
+        self.assertIn("10.0% used · 90.0% available", output)
 
 
 if __name__ == "__main__":

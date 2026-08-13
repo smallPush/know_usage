@@ -67,13 +67,18 @@ select { color: #cbd4e9; background: var(--panel-deep); border: 1px solid var(--
 .capacity label, .efficiency label { display: block; color: var(--muted); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; margin-bottom: 8px; }
 .capacity strong { font-size: 47px; }
 .quota-heading { color: var(--muted); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
-.quota { margin-top: 18px; }
-.quota-title { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
-.quota-title b { color: var(--cyan); font-size: 13px; }
+.quota-list { display: grid; gap: 22px; margin-top: 18px; }
+.quota { min-width: 0; }
+.quota-title { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 12px; margin-bottom: 9px; }
+.quota-title b { color: var(--cyan); font-size: 13px; line-height: 1.35; overflow-wrap: anywhere; }
+.quota-title b span { color: var(--muted); padding: 0 2px; }
 .quota.agy .quota-title b { color: var(--pink); }
-.quota-title span { font-size: 12px; color: var(--muted); }
-.quota .track { height: 11px; }
-.quota small { display: block; color: #697896; margin-top: 7px; }
+.quota-title strong { color: var(--text); font-size: 15px; white-space: nowrap; }
+.quota-title strong small { color: var(--muted); font-size: 10px; font-weight: 500; text-transform: uppercase; letter-spacing: .05em; }
+.quota .track { height: 9px; }
+.quota-meta { display: flex; flex-wrap: wrap; gap: 5px 12px; margin-top: 9px; color: #697896; font-size: 10px; line-height: 1.45; }
+.quota-meta span { position: relative; }
+.quota-meta span + span::before { content: "·"; position: absolute; left: -8px; color: #485674; }
 .empty { color: var(--muted); font-size: 13px; margin: 16px 0; }
 .divider { height: 1px; background: var(--line); margin: 28px 0; }
 .efficiency { display: flex; justify-content: space-between; align-items: end; }
@@ -98,5 +103,8 @@ footer { display: flex; justify-content: space-between; gap: 20px; padding: 15px
   h1 { font-size: 25px; }
   .hero-metric strong { font-size: 36px; }
   .refresh span { display: none; }
+  .side-panel { padding: 22px; }
+  .quota-title { grid-template-columns: 1fr; gap: 4px; }
+  .quota-title strong { justify-self: start; }
   footer { flex-direction: column; }
 }
