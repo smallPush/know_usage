@@ -11,19 +11,19 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from token_usage import agy_events, agy_quotas, codex_events, codex_live_quotas, codex_quotas, usage_payload
+from token_usage import (
+    DEFAULT_AGY_PATHS,
+    agy_events,
+    agy_quotas,
+    codex_events,
+    codex_live_quotas,
+    codex_quotas,
+    usage_payload,
+)
 
 
 ROOT = Path(__file__).resolve().parent
 WEB_ROOT = ROOT / "web"
-DEFAULT_AGY_PATHS = [
-    Path("~/.agy").expanduser(),
-    Path("~/.antigravity").expanduser(),
-    Path("~/.config/agy").expanduser(),
-    Path("~/.gemini/antigravity-cli").expanduser(),
-    Path("~/.local/share/agy").expanduser(),
-    Path("~/.config/Antigravity/logs").expanduser(),
-]
 
 
 def collect_usage(days: int, live_quota: bool = True) -> dict:

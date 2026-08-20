@@ -25,6 +25,19 @@ from typing import Any, Iterable
 METRICS = ("input", "output", "cached", "reasoning", "total")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
+DEFAULT_AGY_PATHS: tuple[Path, ...] = (
+    Path(os.environ.get("GEMINI_HOME", "~/.gemini")).expanduser(),
+    Path(os.environ.get("AGY_HOME", "~/.agy")).expanduser(),
+    Path(os.environ.get("ANTIGRAVITY_HOME", "~/.antigravity")).expanduser(),
+    Path("~/.antigravity-ide").expanduser(),
+    Path("~/.config/agy").expanduser(),
+    Path("~/.config/Antigravity").expanduser(),
+    Path("~/.local/share/agy").expanduser(),
+    Path("~/.local/share/antigravity").expanduser(),
+    Path("~/.local/state/agy").expanduser(),
+    Path("~/.local/state/antigravity").expanduser(),
+)
+
 
 @dataclass
 class Usage:
@@ -76,25 +89,72 @@ def parse_time(value: Any, fallback: datetime | None = None) -> datetime:
 
 
 def metric_dict(raw: dict[str, Any]) -> dict[str, int]:
-    """Normalize the formats observed in Codex and Gemini UsageMetadata."""
+    """Normalize token usage formats observed in Codex, Gemini, Claude, and Antigravity."""
     return {
-        "input": number(raw.get("input_tokens", raw.get("inputTokens", raw.get("promptTokenCount")))),
-        "output": number(raw.get("output_tokens", raw.get("outputTokens", raw.get("candidatesTokenCount")))),
-        "cached": number(raw.get("cached_input_tokens", raw.get("cachedTokens", raw.get("cachedContentTokenCount")))),
-        "reasoning": number(raw.get("reasoning_output_tokens", raw.get("reasoningTokens", raw.get("thoughtsTokenCount")))),
-        "total": number(raw.get("total_tokens", raw.get("totalTokens", raw.get("totalTokenCount")))),
+        "input": number(
+            raw.get("input_tokens",
+            raw.get("inputTokens",
+            raw.get("promptTokenCount",
+            raw.get("prompt_tokens",
+            raw.get("prompt_token_count",
+            raw.get("input"))))))
+        ),
+        "output": number(
+            raw.get("output_tokens",
+            raw.get("outputTokens",
+            raw.get("candidatesTokenCount",
+            raw.get("completion_tokens",
+            raw.get("candidates_token_count",
+            raw.get("output"))))))
+        ),
+        "cached": number(
+            raw.get("cached_input_tokens",
+            raw.get("cachedTokens",
+            raw.get("cachedContentTokenCount",
+            raw.get("cache_read_tokens",
+            raw.get("cached_tokens",
+            raw.get("cached_content_token_count",
+            raw.get("cached")))))))
+        ),
+        "reasoning": number(
+            raw.get("reasoning_output_tokens",
+            raw.get("reasoningTokens",
+            raw.get("thoughtsTokenCount",
+            raw.get("thinking_tokens",
+            raw.get("thoughts_token_count",
+            raw.get("thoughts",
+            raw.get("reasoning")))))))
+        ),
+        "total": number(
+            raw.get("total_tokens",
+            raw.get("totalTokens",
+            raw.get("totalTokenCount",
+            raw.get("total_token_count",
+            raw.get("total")))))
+        ),
     }
 
 
 def has_usage(raw: dict[str, Any]) -> bool:
+    if not isinstance(raw, dict):
+        return False
     keys = {str(key).lower() for key in raw}
     token_keys = {
         "input_tokens", "output_tokens", "total_tokens", "cached_input_tokens",
         "inputtokens", "outputtokens", "totaltokens", "prompttokencount",
         "candidatestokencount", "totaltokencount", "cachedcontenttokencount",
-        "thoughtstokencount", "reasoning_output_tokens",
+        "thoughtstokencount", "reasoning_output_tokens", "thinking_tokens",
+        "cache_read_tokens", "prompt_tokens", "completion_tokens", "cached_tokens",
+        "prompt_token_count", "candidates_token_count", "total_token_count",
     }
-    return bool(keys & token_keys) and bool(sum(metric_dict(raw).values()))
+    if keys & token_keys:
+        return bool(sum(metric_dict(raw).values()))
+    short_keys = {"input", "output", "total", "cached", "thoughts", "reasoning"}
+    matching = keys & short_keys
+    if len(matching) >= 2 and any(k in keys for k in ("input", "total", "output")):
+        if all(isinstance(raw.get(k), (int, float)) and not isinstance(raw.get(k), bool) for k in matching):
+            return bool(sum(metric_dict(raw).values()))
+    return False
 
 
 def codex_events(root: Path) -> tuple[list[Usage], int, list[str]]:
@@ -243,7 +303,11 @@ def nested_usage(value: Any, context: dict[str, Any] | None = None) -> Iterable[
     """Find UsageMetadata without double-counting nested objects."""
     if isinstance(value, dict):
         merged = dict(context or {})
-        for key in ("timestamp", "created_at", "createdAt", "time", "model", "modelId", "session_id", "sessionId", "conversation_id", "conversationId"):
+        for key in (
+            "id", "timestamp", "created_at", "createdAt", "time", "startTime",
+            "model", "modelId", "model_name", "modelName",
+            "session_id", "sessionId", "conversation_id", "conversationId",
+        ):
             if key in value and not isinstance(value[key], (dict, list)):
                 merged[key] = value[key]
         if has_usage(value):
@@ -273,15 +337,31 @@ def json_values(line: str) -> Iterable[Any]:
 
 def candidate_agy_files(roots: Iterable[Path]) -> list[Path]:
     allowed = {".json", ".jsonl", ".log", ".ndjson"}
+    ignore_dirs = {
+        "Cache", "Code Cache", "GPUCache", "Crashpad", "node_modules",
+        ".git", "browser_recordings", "crashes", "Dictionaries",
+        "DawnGraphiteCache", "DawnWebGPUCache", "blob_storage",
+        "Session Storage", "Local Storage", "WebStorage", "Service Worker",
+    }
     result: set[Path] = set()
+    expanded_roots: list[Path] = []
     for root in roots:
+        path = root.expanduser().resolve() if isinstance(root, Path) else Path(root).expanduser().resolve()
+        if path.exists() and path not in expanded_roots:
+            expanded_roots.append(path)
+
+    filtered_roots: list[Path] = []
+    for r in sorted(expanded_roots, key=lambda p: len(p.parts)):
+        if not any(r.is_relative_to(parent) for parent in filtered_roots):
+            filtered_roots.append(r)
+
+    for root in filtered_roots:
         if root.is_file():
-            result.add(root)
-            continue
-        if not root.exists():
+            if root.suffix.lower() in allowed:
+                result.add(root)
             continue
         for base, dirs, files in os.walk(root):
-            dirs[:] = [d for d in dirs if d not in {"Cache", "Code Cache", "GPUCache", "Crashpad", "node_modules"}]
+            dirs[:] = [d for d in dirs if d not in ignore_dirs and not d.startswith(".git")]
             for filename in files:
                 path = Path(base) / filename
                 if path.suffix.lower() in allowed:
@@ -297,27 +377,69 @@ def agy_events(roots: Iterable[Path]) -> tuple[list[Usage], int, list[str]]:
     events: list[Usage] = []
     files = candidate_agy_files(roots)
     errors: list[str] = []
-    seen: set[tuple[str, str, int, int, int]] = set()
+    seen: set[tuple[str, str, str, int, int]] = set()
     for path in files:
         fallback = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
         try:
-            with path.open("r", encoding="utf-8", errors="replace") as handle:
-                for line_no, line in enumerate(handle, 1):
-                    if "token" not in line.lower():
+            try:
+                with path.open("rb") as handle:
+                    raw_bytes = handle.read()
+                raw_lower = raw_bytes.lower()
+                if b"token" not in raw_lower and b"prompt" not in raw_lower and b"input" not in raw_lower:
+                    continue
+                content = raw_bytes.decode("utf-8", errors="replace")
+            except OSError as exc:
+                errors.append(f"{path}: {exc}")
+                continue
+
+            if path.suffix.lower() == ".json":
+                try:
+                    data = json.loads(content)
+                    for raw, context in nested_usage(data):
+                        metrics = metric_dict(raw)
+                        if not metrics["total"]:
+                            metrics["total"] = metrics["input"] + metrics["output"] + metrics["reasoning"]
+                        stamp = parse_time(
+                            next((context.get(k) for k in ("timestamp", "created_at", "createdAt", "time", "startTime") if context.get(k) is not None), None),
+                            fallback,
+                        )
+                        session = str(next((context.get(k) for k in ("session_id", "sessionId", "conversation_id", "conversationId") if context.get(k)), path.stem))
+                        model = str(context.get("model") or context.get("modelId") or context.get("model_name") or context.get("modelName") or "unknown")
+                        msg_id = str(context.get("id") or stamp.isoformat())
+                        signature = (str(path), session, msg_id, metrics["input"], metrics["total"])
+                        if signature not in seen and metrics["total"]:
+                            seen.add(signature)
+                            events.append(Usage("agy", stamp, session, model, **metrics))
+                    continue
+                except json.JSONDecodeError:
+                    pass
+
+            file_session = path.stem
+            for line_no, line in enumerate(content.splitlines(), 1):
+                lower = line.lower()
+                for value in json_values(line):
+                    if isinstance(value, dict):
+                        found_session = value.get("sessionId") or value.get("session_id") or value.get("conversationId") or value.get("conversation_id")
+                        if found_session and isinstance(found_session, str):
+                            file_session = found_session
+                    if "token" not in lower and "input" not in lower and "prompt" not in lower:
                         continue
-                    for value in json_values(line):
-                        for raw, context in nested_usage(value):
-                            metrics = metric_dict(raw)
-                            if not metrics["total"]:
-                                metrics["total"] = metrics["input"] + metrics["output"] + metrics["reasoning"]
-                            stamp = parse_time(next((context.get(k) for k in ("timestamp", "created_at", "createdAt", "time") if context.get(k) is not None), None), fallback)
-                            session = str(next((context.get(k) for k in ("session_id", "sessionId", "conversation_id", "conversationId") if context.get(k)), path.stem))
-                            model = str(context.get("model") or context.get("modelId") or "unknown")
-                            signature = (str(path), session, line_no, metrics["input"], metrics["total"])
-                            if signature not in seen and metrics["total"]:
-                                seen.add(signature)
-                                events.append(Usage("agy", stamp, session, model, **metrics))
-        except OSError as exc:
+                    for raw, context in nested_usage(value):
+                        metrics = metric_dict(raw)
+                        if not metrics["total"]:
+                            metrics["total"] = metrics["input"] + metrics["output"] + metrics["reasoning"]
+                        stamp = parse_time(
+                            next((context.get(k) for k in ("timestamp", "created_at", "createdAt", "time", "startTime") if context.get(k) is not None), None),
+                            fallback,
+                        )
+                        session = str(next((context.get(k) for k in ("session_id", "sessionId", "conversation_id", "conversationId") if context.get(k)), file_session))
+                        model = str(context.get("model") or context.get("modelId") or context.get("model_name") or context.get("modelName") or "unknown")
+                        msg_id = str(context.get("id") or f"L{line_no}")
+                        signature = (str(path), session, msg_id, metrics["input"], metrics["total"])
+                        if signature not in seen and metrics["total"]:
+                            seen.add(signature)
+                            events.append(Usage("agy", stamp, session, model, **metrics))
+        except Exception as exc:
             errors.append(f"{path}: {exc}")
     return events, len(files), errors
 
@@ -544,13 +666,8 @@ def main() -> int:
     if args.days < 1:
         print("--days must be greater than zero", file=sys.stderr)
         return 2
-    default_agy = [
-        Path("~/.agy").expanduser(), Path("~/.antigravity").expanduser(), Path("~/.config/agy").expanduser(),
-        Path("~/.gemini/antigravity-cli").expanduser(),
-        Path("~/.local/share/agy").expanduser(), Path("~/.config/Antigravity/logs").expanduser(),
-    ]
     codex, codex_files, codex_errors = codex_events(args.codex_path)
-    agy, agy_files, agy_errors = agy_events([*default_agy, *args.agy_path])
+    agy, agy_files, agy_errors = agy_events([*DEFAULT_AGY_PATHS, *args.agy_path])
     quotas = codex_quotas(args.codex_path)
     quota_warnings: list[str] = []
     if not args.no_live_quota:

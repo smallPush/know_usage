@@ -34,9 +34,63 @@ class UsageTest(unittest.TestCase):
             self.assertEqual(events[0].total, 45)
             self.assertEqual(events[0].model, "gemini-test")
 
+    def test_agy_multiline_json_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session-1.json"
+            data = {
+                "sessionId": "ses-agy-1",
+                "startTime": "2026-08-01T12:00:00Z",
+                "messages": [
+                    {
+                        "id": "msg-1",
+                        "timestamp": "2026-08-01T12:01:00Z",
+                        "model": "gemini-3-flash-preview",
+                        "tokens": {
+                            "input": 500,
+                            "output": 100,
+                            "cached": 200,
+                            "thoughts": 50,
+                            "total": 650
+                        }
+                    }
+                ]
+            }
+            path.write_text(json.dumps(data, indent=2))
+            events, count, errors = agy_events([Path(tmp)])
+            self.assertEqual((count, errors), (1, []))
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0].session, "ses-agy-1")
+            self.assertEqual(events[0].model, "gemini-3-flash-preview")
+            self.assertEqual(events[0].input, 500)
+            self.assertEqual(events[0].output, 100)
+            self.assertEqual(events[0].cached, 200)
+            self.assertEqual(events[0].reasoning, 50)
+            self.assertEqual(events[0].total, 650)
+
+    def test_agy_jsonl_streaming_deduplication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session-stream.jsonl"
+            lines = [
+                {"sessionId": "stream-ses-1"},
+                {"id": "msg-stream-1", "timestamp": "2026-08-01T13:00:00Z", "model": "gemini-3-pro-preview", "tokens": {"input": 1000, "output": 50, "cached": 400, "thoughts": 10, "total": 1060}},
+                {"id": "msg-stream-1", "timestamp": "2026-08-01T13:00:00Z", "model": "gemini-3-pro-preview", "tokens": {"input": 1000, "output": 50, "cached": 400, "thoughts": 10, "total": 1060}, "toolCalls": [{"name": "read"}]},
+            ]
+            path.write_text("\n".join(json.dumps(line) for line in lines))
+            events, count, errors = agy_events([Path(tmp)])
+            self.assertEqual((count, errors), (1, []))
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0].session, "stream-ses-1")
+            self.assertEqual(events[0].total, 1060)
+
     def test_metric_aliases(self):
         value = metric_dict({"inputTokens": 12, "outputTokens": 3, "totalTokens": 15})
         self.assertEqual(value["total"], 15)
+        value2 = metric_dict({"input": 10, "output": 5, "cached": 2, "thoughts": 3, "total": 18})
+        self.assertEqual(value2["input"], 10)
+        self.assertEqual(value2["output"], 5)
+        self.assertEqual(value2["cached"], 2)
+        self.assertEqual(value2["reasoning"], 3)
+        self.assertEqual(value2["total"], 18)
 
     def test_codex_remaining_quota(self):
         with tempfile.TemporaryDirectory() as tmp:
