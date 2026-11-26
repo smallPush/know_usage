@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local token usage dashboard for Codex and Agy/Antigravity.
+"""Local usage dashboard for Codex, Agy/Antigravity, and GitHub Copilot.
 
 Uses only the standard library and never sends usage data off the machine.
 """
@@ -60,6 +60,8 @@ class Quota:
     remaining: float
     reset_time: datetime | None = None
     observed_at: datetime | None = None
+    available_units: float | None = None
+    total_units: float | None = None
 
 
 def number(value: Any) -> int:
@@ -478,6 +480,74 @@ def agy_quotas() -> tuple[list[Quota], str | None]:
         return [], "Agy returned an unrecognized quota response."
 
 
+def parse_copilot_quota(payload: dict[str, Any]) -> Quota | None:
+    snapshots = payload.get("quotaSnapshots")
+    if not isinstance(snapshots, dict):
+        return None
+    observed = datetime.now(timezone.utc)
+    for key, label in (("premium_interactions", "Premium requests"), ("chat", "Chat messages")):
+        bucket = snapshots.get(key)
+        if not isinstance(bucket, dict) or bucket.get("isUnlimitedEntitlement"):
+            continue
+        total = bucket.get("entitlementRequests")
+        percent = bucket.get("remainingPercentage")
+        if type(total) not in (int, float) or not 0 < total < float("inf"):
+            continue
+        if type(percent) not in (int, float) or not 0 <= percent <= 100:
+            continue
+        used = bucket.get("usedRequests")
+        available = max(0, total - used) if type(used) in (int, float) and 0 <= used < float("inf") else None
+        if bucket.get("tokenBasedBilling") is True:
+            label = "AI credits"
+        reset_date = bucket.get("resetDate")
+        reset = parse_time(reset_date, observed) if isinstance(reset_date, str) else observed
+        # Some Copilot CLI versions put the fetch time in resetDate.
+        return Quota("copilot", "GitHub Copilot", label, percent / 100,
+                     reset if reset > observed else None, observed,
+                     available_units=available, total_units=total)
+    return None
+
+
+def copilot_quota(timeout: float = 8) -> tuple[Quota | None, str | None]:
+    executable = shutil.which("copilot")
+    if not executable:
+        return None, None
+    request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "account.getQuota", "params": {}}).encode()
+    frame = f"Content-Length: {len(request)}\r\n\r\n".encode() + request
+    try:
+        result = subprocess.run([executable, "--headless", "--no-auto-update", "--stdio"],
+                                input=frame, capture_output=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, "Could not retrieve the GitHub Copilot quota."
+    if result.returncode:
+        return None, "GitHub Copilot CLI could not retrieve the quota."
+    header, _, body = result.stdout.partition(b"\r\n\r\n")
+    try:
+        response = json.loads(body) if header.startswith(b"Content-Length:") else {}
+    except ValueError:
+        response = {}
+    if not isinstance(response, dict) or response.get("id") != 1:
+        return None, "GitHub Copilot returned an unrecognized quota response."
+    if response.get("error"):
+        return None, "GitHub Copilot could not retrieve the quota. Check that Copilot CLI is signed in."
+    payload = response.get("result")
+    quota = parse_copilot_quota(payload) if isinstance(payload, dict) else None
+    return (quota, None) if quota else (None, "GitHub Copilot did not report a personal quota.")
+
+
+def collect_quotas(codex_path: Path, live: bool) -> tuple[list[Quota], list[str]]:
+    quotas = codex_quotas(codex_path)
+    if not live:
+        return quotas, []
+    live_codex, codex_warning = codex_live_quotas()
+    live_agy, agy_warning = agy_quotas()
+    copilot, copilot_warning = copilot_quota()
+    quotas = [*(live_codex or quotas), *live_agy]
+    if copilot:
+        quotas.append(copilot)
+    return quotas, [warning for warning in (codex_warning, agy_warning, copilot_warning) if warning]
+
+
 def totals(events: Iterable[Usage]) -> dict[str, int]:
     result = {key: 0 for key in METRICS}
     for event in events:
@@ -617,8 +687,9 @@ def render(events: list[Usage], all_events: list[Usage], quotas: list[Quota], da
         out.append(f"  {theme.paint(source.upper().ljust(7), color)} {theme.paint(bar(value, max_source), color)}  {compact(value):>7}  {percentage:5.1f}%")
     out += ["", f"  {theme.paint('QUOTA USAGE', theme.bold)}"]
     if quotas:
+        quota_colors = {"codex": theme.codex, "agy": theme.agy, "copilot": theme.green}
         for quota in quotas:
-            color = theme.codex if quota.source == "codex" else theme.agy
+            color = quota_colors.get(quota.source, theme.agy)
             reset = ""
             if quota.reset_time:
                 reset = f"  resets {quota.reset_time.astimezone().strftime('%m/%d %H:%M')}"
@@ -627,7 +698,12 @@ def render(events: list[Usage], all_events: list[Usage], quotas: list[Quota], da
             if quota.observed_at:
                 observed = f"  updated {quota.observed_at.astimezone().strftime('%m/%d %H:%M')}"
             used = 1 - quota.remaining
-            out.append(f"  {pad(theme.paint(label, color), 45)} {bar(round(used * 100), 100, 14, '█')}  {used:5.1%} used · {quota.remaining:.1%} available{reset}{observed}")
+            balance = f"{quota.remaining:.1%} available"
+            if quota.available_units is not None and quota.total_units is not None:
+                available = f"{quota.available_units:,.2f}".rstrip("0").rstrip(".")
+                total = f"{quota.total_units:,.2f}".rstrip("0").rstrip(".")
+                balance += f" ({available} / {total})"
+            out.append(f"  {pad(theme.paint(label, color), 45)} {bar(round(used * 100), 100, 14, '█')}  {used:5.1%} used · {balance}{reset}{observed}")
     else:
         out.append(f"  {theme.paint('No quota information available.', theme.muted)}")
     out += ["", f"  {theme.paint('MODELS', theme.bold)}"]
@@ -668,18 +744,7 @@ def main() -> int:
         return 2
     codex, codex_files, codex_errors = codex_events(args.codex_path)
     agy, agy_files, agy_errors = agy_events([*DEFAULT_AGY_PATHS, *args.agy_path])
-    quotas = codex_quotas(args.codex_path)
-    quota_warnings: list[str] = []
-    if not args.no_live_quota:
-        live_codex, codex_quota_warning = codex_live_quotas()
-        if live_codex:
-            quotas = live_codex
-        if codex_quota_warning:
-            quota_warnings.append(codex_quota_warning)
-        live_agy, agy_quota_warning = agy_quotas()
-        quotas.extend(live_agy)
-        if agy_quota_warning:
-            quota_warnings.append(agy_quota_warning)
+    quotas, quota_warnings = collect_quotas(args.codex_path, not args.no_live_quota)
     events = sorted([*codex, *agy], key=lambda event: event.timestamp)
     if args.all and events:
         first = min(local_day(e.timestamp) for e in events)

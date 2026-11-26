@@ -1,6 +1,7 @@
 const $ = (selector) => document.querySelector(selector);
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 const number = new Intl.NumberFormat("en");
+const quotaNumber = new Intl.NumberFormat("en", { maximumFractionDigits: 2 });
 const date = new Intl.DateTimeFormat("en", { month: "short", day: "2-digit" });
 const dateTime = new Intl.DateTimeFormat("en", { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 const escapeHtml = (value) => String(value).replace(/[&<>'"]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[character]);
@@ -29,7 +30,9 @@ function renderQuotas(quotas) {
     const remaining = Math.round(quota.remaining * 100);
     const used = 100 - remaining;
     const reset = quota.reset_time ? `Resets ${dateTime.format(new Date(quota.reset_time))}` : "Reset time unavailable";
-    return `<div class="quota ${quota.source === "agy" ? "agy" : ""}><div class="quota-title"><b>${escapeHtml(quota.group)} <span aria-hidden="true">·</span> ${escapeHtml(quota.name)}</b><strong>${used}% <small>used</small></strong></div><div class="track" role="meter" aria-label="${escapeHtml(quota.group)} ${escapeHtml(quota.name)} usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${used}"><i style="width:${used}%"></i></div><div class="quota-meta"><span>${remaining}% available</span><span>${reset}</span>${quota.observed_at ? `<span>Updated ${dateTime.format(new Date(quota.observed_at))}</span>` : ""}</div></div>`;
+    const balance = quota.available_units == null || quota.total_units == null
+      ? "" : ` (${quotaNumber.format(quota.available_units)} / ${quotaNumber.format(quota.total_units)})`;
+    return `<div class="quota ${escapeHtml(quota.source)}"><div class="quota-title"><b>${escapeHtml(quota.group)} <span aria-hidden="true">·</span> ${escapeHtml(quota.name)}</b><strong>${used}% <small>used</small></strong></div><div class="track" role="meter" aria-label="${escapeHtml(quota.group)} ${escapeHtml(quota.name)} usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${used}"><i style="width:${used}%"></i></div><div class="quota-meta"><span>${remaining}% available${balance}</span><span>${reset}</span>${quota.observed_at ? `<span>Updated ${dateTime.format(new Date(quota.observed_at))}</span>` : ""}</div></div>`;
   }).join("") || `<p class="empty">No quota information available.</p>`;
 }
 

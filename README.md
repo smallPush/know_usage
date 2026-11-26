@@ -1,12 +1,14 @@
 # Token Pulse
 
 Local, visual, dependency-free dashboard for monitoring **Codex** and **Agy / Antigravity** token usage.
+It also shows your **GitHub Copilot** account quota.
 
 ## Requirements
 
 - Python 3.10 or later. There are no dependencies to install.
 - A local Codex session, used to read `~/.codex/sessions`.
 - To retrieve the current Agy quota, an installed and authenticated `agy` command.
+- To retrieve the current GitHub Copilot quota, an installed and authenticated `copilot` command.
 
 ```bash
 ./token_usage.py
@@ -45,7 +47,7 @@ Quit and restart OpenCode after cloning the repository or adding the command, th
 /usage
 ```
 
-The command runs `./token_usage.py --days 1 --no-color` and displays the current Codex and Agy usage report in the conversation. OpenCode does not currently support adding custom persistent blocks to its sidebar.
+The command runs `./token_usage.py --days 1 --no-color` and displays the current usage report and available quotas in the conversation. OpenCode does not currently support adding custom persistent blocks to its sidebar.
 
 To add the command to another project, copy `.opencode/commands/usage.md` into that project's `.opencode/commands/` directory and adjust the script path in the command if `token_usage.py` is stored elsewhere.
 
@@ -53,10 +55,11 @@ To add the command to another project, copy `.opencode/commands/usage.md` into t
 
 - **Codex:** reads `~/.codex/sessions/**/*.jsonl`. It calculates increments from cumulative counters to avoid counting tokens twice and retrieves the current quota through the local Codex app server, falling back to the latest recorded snapshot if that request fails. Quota percentages and bars show usage; the available percentage is secondary.
 - **Agy:** retrieves its weekly and five-hour quotas with `agy -p /usage`, and searches for `UsageMetadata` in its JSON, JSONL, and log files under `~/.gemini/antigravity-cli` and Antigravity. Add an export with `--agy-path PATH`.
+- **GitHub Copilot:** retrieves your account quota through the Copilot CLI. Usage-based plans show AI credits. Legacy plans show their request allowance. Credits spent per token depend on the model.
 
 Agy/Antigravity does not always store historical counters in a readable local format. In that case, the dashboard reports them as "not exposed"; it does not estimate tokens from character counts because that would be inaccurate.
 
-History is processed locally, and the script does not read message contents. The quota request runs the official `agy` command, which contacts its service; use `--no-live-quota` to prevent that connection.
+History is processed locally, and the script does not read message contents. Live quota checks use the installed clients and may contact their services. Use `--no-live-quota` to skip these checks.
 
 ## Credentials
 
@@ -66,6 +69,7 @@ This repository does not use a `.env` file, API keys, or project-specific secret
 # Sign in with the client you use before running the dashboard.
 codex login
 agy login
+copilot login
 ```
 
 Do not commit session directories, tokens, or exports containing sensitive data. To inspect local history without invoking Agy:
@@ -102,7 +106,7 @@ If the current branch is not `main`, replace the last command with `git push ori
 --no-color        Output without ANSI colors
 --codex-path DIR  Alternative Codex sessions directory
 --agy-path PATH   Additional Agy file or directory (repeatable)
---no-live-quota   Do not retrieve the current Agy quota
+--no-live-quota   Skip live quota checks and use available local snapshots
 ```
 
 ## License

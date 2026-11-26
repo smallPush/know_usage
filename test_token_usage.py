@@ -4,7 +4,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from token_usage import Quota, Theme, Usage, agy_events, bar, codex_events, codex_quotas, metric_dict, parse_agy_quotas, parse_codex_live_quotas, render, totals, usage_payload
+from token_usage import Quota, Theme, Usage, agy_events, bar, codex_events, codex_quotas, metric_dict, parse_agy_quotas, parse_codex_live_quotas, parse_copilot_quota, render, totals, usage_payload
 
 
 class UsageTest(unittest.TestCase):
@@ -124,6 +124,32 @@ class UsageTest(unittest.TestCase):
 
     def test_zero_bar_is_empty(self):
         self.assertEqual(bar(0, 100, 5), "·····")
+
+    def test_copilot_credit_balance_ignores_fetch_timestamp(self):
+        quota = parse_copilot_quota({"quotaSnapshots": {"premium_interactions": {
+            "tokenBasedBilling": True, "entitlementRequests": 1000, "usedRequests": 175.25,
+            "remainingPercentage": 82.475, "resetDate": datetime.now(timezone.utc).isoformat(),
+        }}})
+        self.assertIsNotNone(quota)
+        self.assertEqual(quota.name, "AI credits")
+        self.assertEqual(quota.available_units, 824.75)
+        self.assertIsNone(quota.reset_time)
+        scanned = {"codex": 0, "agy": 0}
+        self.assertIn("82.5% available (824.75 / 1,000)",
+                      render([], [], [quota], 1, scanned, Theme(False)))
+        self.assertEqual(usage_payload([], [quota], 1, scanned, [])["quotas"][0]["available_units"], 824.75)
+
+    def test_copilot_legacy_chat_quota_falls_back_from_unlimited_premium(self):
+        reset = datetime.now(timezone.utc) + timedelta(days=3)
+        quota = parse_copilot_quota({"quotaSnapshots": {
+            "premium_interactions": {"isUnlimitedEntitlement": True, "entitlementRequests": -1},
+            "chat": {"entitlementRequests": 50, "usedRequests": 50,
+                     "remainingPercentage": 0, "resetDate": reset.isoformat()},
+        }})
+        self.assertIsNotNone(quota)
+        self.assertEqual(quota.name, "Chat messages")
+        self.assertEqual(quota.available_units, 0)
+        self.assertEqual(quota.reset_time, reset)
 
     def test_usage_payload_builds_dashboard_aggregates(self):
         now = datetime.now().astimezone()

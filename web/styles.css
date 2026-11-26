@@ -73,6 +73,7 @@ select { color: #cbd4e9; background: var(--panel-deep); border: 1px solid var(--
 .quota-title b { color: var(--cyan); font-size: 13px; line-height: 1.35; overflow-wrap: anywhere; }
 .quota-title b span { color: var(--muted); padding: 0 2px; }
 .quota.agy .quota-title b { color: var(--pink); }
+.quota.copilot .quota-title b { color: var(--green); }
 .quota-title strong { color: var(--text); font-size: 15px; white-space: nowrap; }
 .quota-title strong small { color: var(--muted); font-size: 10px; font-weight: 500; text-transform: uppercase; letter-spacing: .05em; }
 .quota .track { height: 9px; }
