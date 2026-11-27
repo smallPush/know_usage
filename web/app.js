@@ -21,7 +21,7 @@ function rows(values, type) {
   return values.map((item) => {
     const source = item.source || item.name;
     const label = escapeHtml(type === "model" ? item.model : source.toUpperCase());
-    return `<div class="${type}-row ${source === "agy" ? "agy" : ""}"><b title="${label}">${label}</b><div class="track"><i style="width:${item.total * 100 / maximum}%"></i></div><span>${compact.format(item.total)}</span></div>`;
+    return `<div class="${type}-row ${escapeHtml(source)}"><b title="${label}">${label}</b><div class="track"><i style="width:${item.total * 100 / maximum}%"></i></div><span>${compact.format(item.total)}</span></div>`;
   }).join("") || `<p class="empty">No usage in this period.</p>`;
 }
 
@@ -44,14 +44,14 @@ function render(data) {
   $("#change").textContent = data.change_percent == null ? "no previous period" : `${data.change_percent >= 0 ? "+" : ""}${data.change_percent.toFixed(1)}% vs. previous period`;
   $("#breakdown").textContent = `${compact.format(totals.input)} input · ${compact.format(totals.output)} output · ${compact.format(totals.cached)} cached · ${compact.format(totals.reasoning)} reasoning`;
   $("#activity").textContent = `${data.sessions} sessions · ${data.active_days} active days · ${compact.format(totals.total / Math.max(1, data.active_days))} tokens/active day`;
-  const sourceRows = ["codex", "agy"].map((source) => ({ source, total: data.by_source[source] || 0 }));
+  const sourceRows = ["codex", "agy", "claude", "opencode"].map((source) => ({ source, total: data.by_source[source] || 0 }));
   $("#tools").innerHTML = rows(sourceRows, "tool");
   $("#models").innerHTML = rows(data.models, "model");
   renderBars(data.daily);
   renderQuotas(data.quotas);
   $("#cache-rate").textContent = `${totals.input ? (totals.cached * 100 / totals.input).toFixed(1) : "0.0"}%`;
   $("#last-sync").textContent = dateTime.format(new Date(data.generated_at));
-  $("#sources").textContent = `${data.sources.codex_files} Codex sessions · ${data.sources.agy_files} Agy files`;
+  $("#sources").textContent = `${data.sources.codex_files} Codex sessions · ${data.sources.agy_files} Agy files · ${data.sources.claude_files || 0} Claude files · ${data.sources.opencode_files || 0} OpenCode files`;
   $("#warning").textContent = data.warnings.length ? `${data.warnings.length} warning${data.warnings.length === 1 ? "" : "s"}` : "All sources read successfully";
 }
 

@@ -13,9 +13,13 @@ from urllib.parse import parse_qs, urlparse
 
 from token_usage import (
     DEFAULT_AGY_PATHS,
+    DEFAULT_CLAUDE_PATHS,
+    DEFAULT_OPENCODE_PATHS,
     agy_events,
+    claude_events,
     codex_events,
     collect_quotas,
+    opencode_events,
     usage_payload,
 )
 
@@ -28,10 +32,18 @@ def collect_usage(days: int, live_quota: bool = True) -> dict:
     codex_path = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser() / "sessions"
     codex, codex_files, codex_errors = codex_events(codex_path)
     agy, agy_files, agy_errors = agy_events(DEFAULT_AGY_PATHS)
+    claude, claude_files, claude_errors = claude_events(DEFAULT_CLAUDE_PATHS)
+    opencode, opencode_files, opencode_errors = opencode_events(DEFAULT_OPENCODE_PATHS)
     quotas, quota_warnings = collect_quotas(codex_path, live_quota)
-    warnings = [*codex_errors, *agy_errors, *quota_warnings]
-    events = sorted([*codex, *agy], key=lambda event: event.timestamp)
-    payload = usage_payload(events, quotas, days, {"codex": codex_files, "agy": agy_files}, warnings)
+    warnings = [*codex_errors, *agy_errors, *claude_errors, *opencode_errors, *quota_warnings]
+    events = sorted([*codex, *agy, *claude, *opencode], key=lambda event: event.timestamp)
+    scanned = {
+        "codex": codex_files,
+        "agy": agy_files,
+        "claude": claude_files,
+        "opencode": opencode_files,
+    }
+    payload = usage_payload(events, quotas, days, scanned, warnings)
     payload.pop("events")
     return payload
 

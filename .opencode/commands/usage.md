@@ -1,5 +1,5 @@
 ---
-description: Muestra el uso de Codex y Agy y la cuota de GitHub Copilot
+description: Muestra el uso de Codex, Agy, Claude y OpenCode y la cuota de GitHub Copilot
 ---
 
 Muestra exactamente el siguiente informe de uso en un bloque de texto, sin analizarlo ni resumirlo:

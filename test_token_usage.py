@@ -1,10 +1,29 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from token_usage import Quota, Theme, Usage, agy_events, bar, codex_events, codex_quotas, metric_dict, parse_agy_quotas, parse_codex_live_quotas, parse_copilot_quota, render, totals, usage_payload
+from token_usage import (
+    Quota,
+    Theme,
+    Usage,
+    _extract_jsonrpc_message,
+    agy_events,
+    bar,
+    claude_events,
+    codex_events,
+    codex_quotas,
+    metric_dict,
+    opencode_events,
+    parse_agy_quotas,
+    parse_codex_live_quotas,
+    parse_copilot_quota,
+    render,
+    totals,
+    usage_payload,
+)
 
 
 class UsageTest(unittest.TestCase):
@@ -151,6 +170,21 @@ class UsageTest(unittest.TestCase):
         self.assertEqual(quota.available_units, 0)
         self.assertEqual(quota.reset_time, reset)
 
+    def test_extract_jsonrpc_message_skips_notifications_and_waits_for_full_frame(self):
+        notif = json.dumps({"jsonrpc": "2.0", "method": "window/logMessage", "params": {"message": "ready"}}).encode()
+        reply = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"quotaSnapshots": {}}}).encode()
+        stream = (
+            f"Content-Length: {len(notif)}\r\n\r\n".encode() + notif
+            + f"Content-Length: {len(reply)}\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n".encode()
+            + reply
+        )
+        partial_msg, remaining = _extract_jsonrpc_message(stream[:-10], request_id=1)
+        self.assertIsNone(partial_msg)
+        self.assertTrue(remaining.startswith(b"Content-Length:"))
+        full_msg, rest = _extract_jsonrpc_message(stream, request_id=1)
+        self.assertEqual(rest, b"")
+        self.assertEqual(full_msg, {"jsonrpc": "2.0", "id": 1, "result": {"quotaSnapshots": {}}})
+
     def test_usage_payload_builds_dashboard_aggregates(self):
         now = datetime.now().astimezone()
         events = [
@@ -174,6 +208,123 @@ class UsageTest(unittest.TestCase):
         output = render([], [], [Quota("codex", "Codex", "Weekly", 0.90)], 1,
                         {"codex": 0, "agy": 0}, Theme(False))
         self.assertIn("10.0% used · 90.0% available", output)
+
+    def test_claude_jsonl_usage_and_streaming_deduplication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project_dir = Path(tmp) / "projects" / "my-repo"
+            project_dir.mkdir(parents=True)
+            path = project_dir / "session-claude.jsonl"
+            lines = [
+                {
+                    "uuid": "u1",
+                    "sessionId": "claude-ses-1",
+                    "timestamp": "2026-08-01T14:00:00Z",
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg_01",
+                        "model": "claude-sonnet-4-6",
+                        "role": "assistant",
+                        "usage": {
+                            "input_tokens": 100,
+                            "cache_creation_input_tokens": 200,
+                            "cache_read_input_tokens": 700,
+                            "output_tokens": 1,
+                        },
+                    },
+                },
+                {
+                    "uuid": "u2",
+                    "sessionId": "claude-ses-1",
+                    "timestamp": "2026-08-01T14:00:02Z",
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg_01",
+                        "model": "claude-sonnet-4-6",
+                        "role": "assistant",
+                        "usage": {
+                            "input_tokens": 100,
+                            "cache_creation_input_tokens": 200,
+                            "cache_read_input_tokens": 700,
+                            "output_tokens": 150,
+                        },
+                    },
+                },
+            ]
+            path.write_text("\n".join(json.dumps(line) for line in lines))
+            events, count, errors = claude_events([Path(tmp)])
+            self.assertEqual((count, errors), (1, []))
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0].source, "claude")
+            self.assertEqual(events[0].session, "claude-ses-1")
+            self.assertEqual(events[0].model, "claude-sonnet-4-6")
+            self.assertEqual(events[0].input, 1000)
+            self.assertEqual(events[0].cached, 700)
+            self.assertEqual(events[0].output, 150)
+            self.assertEqual(events[0].total, 1150)
+
+    def test_opencode_sqlite_and_json_storage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "opencode.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL)"
+            )
+            msg_1 = {
+                "role": "assistant",
+                "providerID": "anthropic",
+                "modelID": "claude-sonnet-4-20250514",
+                "tokens": {
+                    "input": 600,
+                    "output": 100,
+                    "reasoning": 50,
+                    "cache": {"read": 1400, "write": 0},
+                    "total": 2150,
+                },
+                "time": {"created": 1754056800000, "completed": 1754056803000},
+            }
+            conn.execute(
+                "INSERT INTO message (id, session_id, time_created, data) VALUES (?, ?, ?, ?)",
+                ("msg_oc_1", "ses_oc_1", 1754056800000, json.dumps(msg_1)),
+            )
+            conn.commit()
+            conn.close()
+
+            msg_dir = root / "storage" / "message" / "ses_oc_2"
+            msg_dir.mkdir(parents=True)
+            msg_2 = {
+                "id": "msg_oc_2",
+                "sessionID": "ses_oc_2",
+                "role": "assistant",
+                "model": {"providerID": "openai", "modelID": "gpt-5"},
+                "tokens": {
+                    "input": 300,
+                    "output": 80,
+                    "reasoning": 20,
+                    "cache": {"read": 500, "write": 100},
+                },
+                "time": {"created": 1754060400000},
+            }
+            (msg_dir / "msg_oc_2.json").write_text(json.dumps(msg_2))
+            # Duplicate of msg_oc_1 in flat storage should be deduplicated
+            (msg_dir / "msg_oc_1.json").write_text(json.dumps({"id": "msg_oc_1", "sessionID": "ses_oc_1", **msg_1}))
+
+            events, count, errors = opencode_events([root])
+            self.assertEqual((count, errors), (3, []))
+            self.assertEqual(len(events), 2)
+            by_session = {event.session: event for event in events}
+            self.assertEqual(by_session["ses_oc_1"].model, "claude-sonnet-4-20250514")
+            self.assertEqual(by_session["ses_oc_1"].input, 2000)
+            self.assertEqual(by_session["ses_oc_1"].cached, 1400)
+            self.assertEqual(by_session["ses_oc_1"].output, 100)
+            self.assertEqual(by_session["ses_oc_1"].reasoning, 50)
+            self.assertEqual(by_session["ses_oc_1"].total, 2150)
+            self.assertEqual(by_session["ses_oc_2"].model, "gpt-5")
+            self.assertEqual(by_session["ses_oc_2"].input, 900)
+            self.assertEqual(by_session["ses_oc_2"].cached, 500)
+            self.assertEqual(by_session["ses_oc_2"].output, 80)
+            self.assertEqual(by_session["ses_oc_2"].reasoning, 20)
+            self.assertEqual(by_session["ses_oc_2"].total, 1000)
 
 
 if __name__ == "__main__":

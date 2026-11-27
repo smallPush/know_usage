@@ -1,12 +1,12 @@
 # Token Pulse
 
-Local, visual, dependency-free dashboard for monitoring **Codex** and **Agy / Antigravity** token usage.
+Local, visual, dependency-free dashboard for monitoring **Codex**, **Agy / Antigravity**, **Claude Code**, and **OpenCode** token usage.
 It also shows your **GitHub Copilot** account quota.
 
 ## Requirements
 
 - Python 3.10 or later. There are no dependencies to install.
-- A local Codex session, used to read `~/.codex/sessions`.
+- Local session logs or databases for the tools you use (`~/.codex/sessions`, `~/.gemini` / `~/.agy`, `~/.claude`, `~/.local/share/opencode`).
 - To retrieve the current Agy quota, an installed and authenticated `agy` command.
 - To retrieve the current GitHub Copilot quota, an installed and authenticated `copilot` command.
 
@@ -55,6 +55,8 @@ To add the command to another project, copy `.opencode/commands/usage.md` into t
 
 - **Codex:** reads `~/.codex/sessions/**/*.jsonl`. It calculates increments from cumulative counters to avoid counting tokens twice and retrieves the current quota through the local Codex app server, falling back to the latest recorded snapshot if that request fails. Quota percentages and bars show usage; the available percentage is secondary.
 - **Agy:** retrieves its weekly and five-hour quotas with `agy -p /usage`, and searches for `UsageMetadata` in its JSON, JSONL, and log files under `~/.gemini/antigravity-cli` and Antigravity. Add an export with `--agy-path PATH`.
+- **Claude:** reads session transcripts under `~/.claude` and `~/.config/claude` (such as `~/.claude/projects/**/*.jsonl`), normalizing uncached input, cache creation, cache read, and output tokens and deduplicating streaming message updates. Add additional paths with `--claude-path PATH`.
+- **OpenCode:** reads message usage from the local SQLite database (`~/.local/share/opencode/opencode.db`) as well as flat-file message logs (`~/.local/share/opencode/storage/message/**/*.json`). Add additional paths with `--opencode-path PATH`.
 - **GitHub Copilot:** retrieves your account quota through the Copilot CLI. Usage-based plans show AI credits. Legacy plans show their request allowance. Credits spent per token depend on the model.
 
 Agy/Antigravity does not always store historical counters in a readable local format. In that case, the dashboard reports them as "not exposed"; it does not estimate tokens from character counts because that would be inaccurate.
@@ -100,13 +102,15 @@ If the current branch is not `main`, replace the last command with `git push ori
 ## Options
 
 ```text
---days N          Visible period (30 days by default)
---all             All available history
---json            Structured export
---no-color        Output without ANSI colors
---codex-path DIR  Alternative Codex sessions directory
---agy-path PATH   Additional Agy file or directory (repeatable)
---no-live-quota   Skip live quota checks and use available local snapshots
+--days N              Visible period (30 days by default)
+--all                 All available history
+--json                Structured export
+--no-color            Output without ANSI colors
+--codex-path DIR      Alternative Codex sessions directory
+--agy-path PATH       Additional Agy file or directory (repeatable)
+--claude-path PATH    Additional Claude file or directory (repeatable)
+--opencode-path PATH  Additional OpenCode database or JSON path (repeatable)
+--no-live-quota       Skip live quota checks and use available local snapshots
 ```
 
 ## License

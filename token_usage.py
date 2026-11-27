@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local usage dashboard for Codex, Agy/Antigravity, and GitHub Copilot.
+"""Local usage dashboard for Codex, Agy/Antigravity, Claude, OpenCode, and GitHub Copilot.
 
 Uses only the standard library and never sends usage data off the machine.
 """
@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 from collections import Counter, defaultdict
@@ -23,6 +24,7 @@ from typing import Any, Iterable
 
 
 METRICS = ("input", "output", "cached", "reasoning", "total")
+SOURCES = ("codex", "agy", "claude", "opencode")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 DEFAULT_AGY_PATHS: tuple[Path, ...] = (
@@ -36,6 +38,18 @@ DEFAULT_AGY_PATHS: tuple[Path, ...] = (
     Path("~/.local/share/antigravity").expanduser(),
     Path("~/.local/state/agy").expanduser(),
     Path("~/.local/state/antigravity").expanduser(),
+)
+
+DEFAULT_CLAUDE_PATHS: tuple[Path, ...] = (
+    Path(os.environ.get("CLAUDE_CONFIG_DIR", "~/.claude")).expanduser(),
+    Path("~/.config/claude").expanduser(),
+)
+
+DEFAULT_OPENCODE_PATHS: tuple[Path, ...] = (
+    Path(os.environ.get("OPENCODE_DATA_DIR", "~/.local/share/opencode")).expanduser(),
+    Path(os.environ.get("XDG_DATA_HOME", "~/.local/share")).expanduser() / "opencode",
+    Path("~/.opencode").expanduser(),
+    Path("~/.config/opencode").expanduser(),
 )
 
 
@@ -91,49 +105,77 @@ def parse_time(value: Any, fallback: datetime | None = None) -> datetime:
 
 
 def metric_dict(raw: dict[str, Any]) -> dict[str, int]:
-    """Normalize token usage formats observed in Codex, Gemini, Claude, and Antigravity."""
+    """Normalize token usage formats observed in Codex, Gemini, Claude, OpenCode, and Antigravity."""
+    cache = raw.get("cache") if isinstance(raw.get("cache"), dict) else {}
+    raw_input = number(
+        raw.get("input_tokens",
+        raw.get("inputTokens",
+        raw.get("promptTokenCount",
+        raw.get("prompt_tokens",
+        raw.get("prompt_token_count",
+        raw.get("input"))))))
+    )
+    output = number(
+        raw.get("output_tokens",
+        raw.get("outputTokens",
+        raw.get("candidatesTokenCount",
+        raw.get("completion_tokens",
+        raw.get("candidates_token_count",
+        raw.get("output"))))))
+    )
+    cached = number(
+        raw.get("cached_input_tokens",
+        raw.get("cachedTokens",
+        raw.get("cachedContentTokenCount",
+        raw.get("cache_read_input_tokens",
+        raw.get("cache_read_tokens",
+        raw.get("cached_tokens",
+        raw.get("cached_content_token_count",
+        raw.get("cached",
+        cache.get("read")))))))))
+    )
+    cache_write = number(
+        raw.get("cache_creation_input_tokens",
+        raw.get("cache_write_input_tokens",
+        raw.get("cache_creation_tokens",
+        raw.get("cache_write_tokens",
+        cache.get("write")))))
+    )
+    reasoning = number(
+        raw.get("reasoning_output_tokens",
+        raw.get("reasoningTokens",
+        raw.get("thoughtsTokenCount",
+        raw.get("thinking_tokens",
+        raw.get("thoughts_token_count",
+        raw.get("thoughts",
+        raw.get("reasoning")))))))
+    )
+    total = number(
+        raw.get("total_tokens",
+        raw.get("totalTokens",
+        raw.get("totalTokenCount",
+        raw.get("total_token_count",
+        raw.get("total")))))
+    )
+    separate_cache = (
+        isinstance(raw.get("cache"), dict)
+        or any(key in raw for key in (
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+            "cache_write_input_tokens",
+            "cache_creation_tokens",
+            "cache_write_tokens",
+        ))
+    )
+    if separate_cache and (cached or cache_write):
+        if not (total and total == raw_input + output + reasoning and raw_input >= cached + cache_write):
+            raw_input += cached + cache_write
     return {
-        "input": number(
-            raw.get("input_tokens",
-            raw.get("inputTokens",
-            raw.get("promptTokenCount",
-            raw.get("prompt_tokens",
-            raw.get("prompt_token_count",
-            raw.get("input"))))))
-        ),
-        "output": number(
-            raw.get("output_tokens",
-            raw.get("outputTokens",
-            raw.get("candidatesTokenCount",
-            raw.get("completion_tokens",
-            raw.get("candidates_token_count",
-            raw.get("output"))))))
-        ),
-        "cached": number(
-            raw.get("cached_input_tokens",
-            raw.get("cachedTokens",
-            raw.get("cachedContentTokenCount",
-            raw.get("cache_read_tokens",
-            raw.get("cached_tokens",
-            raw.get("cached_content_token_count",
-            raw.get("cached")))))))
-        ),
-        "reasoning": number(
-            raw.get("reasoning_output_tokens",
-            raw.get("reasoningTokens",
-            raw.get("thoughtsTokenCount",
-            raw.get("thinking_tokens",
-            raw.get("thoughts_token_count",
-            raw.get("thoughts",
-            raw.get("reasoning")))))))
-        ),
-        "total": number(
-            raw.get("total_tokens",
-            raw.get("totalTokens",
-            raw.get("totalTokenCount",
-            raw.get("total_token_count",
-            raw.get("total")))))
-        ),
+        "input": raw_input,
+        "output": output,
+        "cached": cached,
+        "reasoning": reasoning,
+        "total": total,
     }
 
 
@@ -146,15 +188,19 @@ def has_usage(raw: dict[str, Any]) -> bool:
         "inputtokens", "outputtokens", "totaltokens", "prompttokencount",
         "candidatestokencount", "totaltokencount", "cachedcontenttokencount",
         "thoughtstokencount", "reasoning_output_tokens", "thinking_tokens",
-        "cache_read_tokens", "prompt_tokens", "completion_tokens", "cached_tokens",
+        "cache_read_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
+        "cache_write_input_tokens", "cache_creation_tokens", "cache_write_tokens",
+        "prompt_tokens", "completion_tokens", "cached_tokens",
         "prompt_token_count", "candidates_token_count", "total_token_count",
     }
     if keys & token_keys:
         return bool(sum(metric_dict(raw).values()))
-    short_keys = {"input", "output", "total", "cached", "thoughts", "reasoning"}
+    short_keys = {"input", "output", "total", "cached", "cache", "thoughts", "reasoning"}
     matching = keys & short_keys
     if len(matching) >= 2 and any(k in keys for k in ("input", "total", "output")):
-        if all(isinstance(raw.get(k), (int, float)) and not isinstance(raw.get(k), bool) for k in matching):
+        scalar_keys = [k for k in matching if k != "cache"]
+        cache_ok = "cache" not in matching or isinstance(raw.get("cache"), dict)
+        if cache_ok and scalar_keys and all(isinstance(raw.get(k), (int, float)) and not isinstance(raw.get(k), bool) for k in scalar_keys):
             return bool(sum(metric_dict(raw).values()))
     return False
 
@@ -306,12 +352,23 @@ def nested_usage(value: Any, context: dict[str, Any] | None = None) -> Iterable[
     if isinstance(value, dict):
         merged = dict(context or {})
         for key in (
-            "id", "timestamp", "created_at", "createdAt", "time", "startTime",
-            "model", "modelId", "model_name", "modelName",
-            "session_id", "sessionId", "conversation_id", "conversationId",
+            "id", "uuid", "requestId", "request_id", "messageId", "message_id",
+            "timestamp", "created_at", "createdAt", "time", "startTime",
+            "model", "modelId", "modelID", "model_id", "model_name", "modelName",
+            "session_id", "sessionId", "sessionID", "conversation_id", "conversationId",
         ):
             if key in value and not isinstance(value[key], (dict, list)):
                 merged[key] = value[key]
+        if isinstance(value.get("time"), dict):
+            time_obj = value["time"]
+            stamp_val = time_obj.get("created") or time_obj.get("completed") or time_obj.get("updated")
+            if stamp_val is not None:
+                merged["time"] = stamp_val
+        if isinstance(value.get("model"), dict):
+            model_obj = value["model"]
+            model_val = model_obj.get("modelID") or model_obj.get("modelId") or model_obj.get("id") or model_obj.get("name")
+            if model_val:
+                merged["model"] = model_val
         if has_usage(value):
             yield value, merged
             return
@@ -337,13 +394,19 @@ def json_values(line: str) -> Iterable[Any]:
             return
 
 
-def candidate_agy_files(roots: Iterable[Path]) -> list[Path]:
-    allowed = {".json", ".jsonl", ".log", ".ndjson"}
+def candidate_agy_files(
+    roots: Iterable[Path],
+    allowed: set[str] | None = None,
+    extra_ignore_dirs: set[str] | None = None,
+) -> list[Path]:
+    allowed_ext = allowed or {".json", ".jsonl", ".log", ".ndjson"}
     ignore_dirs = {
         "Cache", "Code Cache", "GPUCache", "Crashpad", "node_modules",
         ".git", "browser_recordings", "crashes", "Dictionaries",
         "DawnGraphiteCache", "DawnWebGPUCache", "blob_storage",
         "Session Storage", "Local Storage", "WebStorage", "Service Worker",
+        "statsig", "ide", "todos", "shell-snapshots",
+        *(extra_ignore_dirs or set()),
     }
     result: set[Path] = set()
     expanded_roots: list[Path] = []
@@ -359,14 +422,14 @@ def candidate_agy_files(roots: Iterable[Path]) -> list[Path]:
 
     for root in filtered_roots:
         if root.is_file():
-            if root.suffix.lower() in allowed:
+            if root.suffix.lower() in allowed_ext:
                 result.add(root)
             continue
         for base, dirs, files in os.walk(root):
             dirs[:] = [d for d in dirs if d not in ignore_dirs and not d.startswith(".git")]
             for filename in files:
                 path = Path(base) / filename
-                if path.suffix.lower() in allowed:
+                if path.suffix.lower() in allowed_ext:
                     try:
                         if path.stat().st_size <= 25 * 1024 * 1024:
                             result.add(path)
@@ -446,6 +509,212 @@ def agy_events(roots: Iterable[Path]) -> tuple[list[Usage], int, list[str]]:
     return events, len(files), errors
 
 
+def _context_usage(source: str, raw: dict[str, Any], context: dict[str, Any], fallback_stamp: datetime, fallback_session: str, fallback_id: str) -> tuple[str, Usage] | None:
+    metrics = metric_dict(raw)
+    if not metrics["total"]:
+        metrics["total"] = metrics["input"] + metrics["output"] + metrics["reasoning"]
+    if not metrics["total"]:
+        return None
+    stamp = parse_time(
+        next((context.get(k) for k in ("timestamp", "created_at", "createdAt", "time", "startTime") if context.get(k) is not None), None),
+        fallback_stamp,
+    )
+    session = str(next((context.get(k) for k in ("session_id", "sessionId", "sessionID", "conversation_id", "conversationId") if context.get(k)), fallback_session))
+    model = str(next((context.get(k) for k in ("model", "modelID", "modelId", "model_id", "model_name", "modelName") if context.get(k)), "unknown"))
+    msg_id = str(next((context.get(k) for k in ("message_id", "messageId", "id", "requestId", "request_id", "uuid") if context.get(k)), fallback_id))
+    return msg_id, Usage(source, stamp, session, model, **metrics)
+
+
+def _merge_usage(existing: Usage, incoming: Usage) -> Usage:
+    return Usage(
+        source=incoming.source,
+        timestamp=max(existing.timestamp, incoming.timestamp),
+        session=incoming.session,
+        model=incoming.model if incoming.model != "unknown" else existing.model,
+        input=max(existing.input, incoming.input),
+        output=max(existing.output, incoming.output),
+        cached=max(existing.cached, incoming.cached),
+        reasoning=max(existing.reasoning, incoming.reasoning),
+        total=max(existing.total, incoming.total),
+    )
+
+
+def claude_events(roots: Iterable[Path]) -> tuple[list[Usage], int, list[str]]:
+    """Read Claude Code session usage from JSONL and JSON transcripts."""
+    files = [
+        path for path in candidate_agy_files(roots, allowed={".jsonl", ".json", ".ndjson"})
+        if path.name not in {".credentials.json", "settings.json", "settings.local.json", "config.json"}
+    ]
+    errors: list[str] = []
+    by_message: dict[tuple[str, str, str], Usage] = {}
+    for path in files:
+        fallback = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+        try:
+            try:
+                with path.open("rb") as handle:
+                    raw_bytes = handle.read()
+                raw_lower = raw_bytes.lower()
+                if b"token" not in raw_lower and b"usage" not in raw_lower and b"input" not in raw_lower:
+                    continue
+                content = raw_bytes.decode("utf-8", errors="replace")
+            except OSError as exc:
+                errors.append(f"{path}: {exc}")
+                continue
+
+            if path.suffix.lower() == ".json":
+                try:
+                    data = json.loads(content)
+                    for idx, (raw, context) in enumerate(nested_usage(data), 1):
+                        parsed = _context_usage("claude", raw, context, fallback, path.stem, f"J{idx}")
+                        if parsed:
+                            msg_id, usage = parsed
+                            key = (str(path), usage.session, msg_id)
+                            by_message[key] = _merge_usage(by_message[key], usage) if key in by_message else usage
+                    continue
+                except json.JSONDecodeError:
+                    pass
+
+            file_session = path.stem
+            for line_no, line in enumerate(content.splitlines(), 1):
+                lower = line.lower()
+                for value in json_values(line):
+                    if isinstance(value, dict):
+                        found_session = value.get("sessionId") or value.get("session_id") or value.get("sessionID") or value.get("conversationId") or value.get("conversation_id")
+                        if found_session and isinstance(found_session, str):
+                            file_session = found_session
+                    if "token" not in lower and "usage" not in lower and "input" not in lower:
+                        continue
+                    for raw, context in nested_usage(value):
+                        parsed = _context_usage("claude", raw, context, fallback, file_session, f"L{line_no}")
+                        if parsed:
+                            msg_id, usage = parsed
+                            key = (str(path), usage.session, msg_id)
+                            by_message[key] = _merge_usage(by_message[key], usage) if key in by_message else usage
+        except Exception as exc:
+            errors.append(f"{path}: {exc}")
+    return list(by_message.values()), len(files), errors
+
+
+def _read_opencode_db(path: Path, by_message: dict[tuple[str, str], Usage], errors: list[str]) -> None:
+    fallback = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+    conn: sqlite3.Connection | None = None
+    try:
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        except sqlite3.Error:
+            conn = sqlite3.connect(str(path))
+        cursor = conn.cursor()
+        tables = {
+            row[0]
+            for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            if isinstance(row[0], str)
+        }
+        for table in ("message", "session_message"):
+            if table not in tables:
+                continue
+            columns = {row[1] for row in cursor.execute(f"PRAGMA table_info({table})")}
+            if "data" not in columns:
+                continue
+            id_col = "id" if "id" in columns else "rowid"
+            session_col = "session_id" if "session_id" in columns else ("sessionId" if "sessionId" in columns else "''")
+            time_col = "time_created" if "time_created" in columns else ("created_at" if "created_at" in columns else "NULL")
+            for row_id, row_session, row_time, raw_data in cursor.execute(
+                f"SELECT {id_col}, {session_col}, {time_col}, data FROM {table}"
+            ):
+                if not isinstance(raw_data, str) or not raw_data:
+                    continue
+                try:
+                    data = json.loads(raw_data)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                base_context: dict[str, Any] = {}
+                if row_id is not None:
+                    base_context["id"] = str(row_id)
+                if row_session:
+                    base_context["session_id"] = str(row_session)
+                if row_time is not None:
+                    base_context["time"] = row_time
+                for idx, (raw, context) in enumerate(nested_usage(data, base_context), 1):
+                    fallback_session = str(row_session or path.stem)
+                    fallback_id = str(row_id or f"{table}-{idx}")
+                    parsed = _context_usage("opencode", raw, context, fallback, fallback_session, fallback_id)
+                    if parsed:
+                        msg_id, usage = parsed
+                        key = (usage.session, msg_id)
+                        by_message[key] = _merge_usage(by_message[key], usage) if key in by_message else usage
+    except (sqlite3.Error, OSError) as exc:
+        errors.append(f"{path}: {exc}")
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def opencode_events(roots: Iterable[Path]) -> tuple[list[Usage], int, list[str]]:
+    """Read OpenCode usage from SQLite (opencode.db) and message JSON storage."""
+    ignore_dirs = {"part", "parts", "project", "session", "session_diff", "todo", "snapshot", "commands", "skills", "plugins"}
+    skip_names = {"opencode.json", "opencode.jsonc", "auth.json", "package.json", "package-lock.json", "bun.lockb", "config.json"}
+    db_exts = {".db", ".sqlite", ".sqlite3"}
+    json_exts = {".json", ".jsonl", ".ndjson"}
+    candidates = [
+        path for path in candidate_agy_files(roots, allowed=db_exts | json_exts, extra_ignore_dirs=ignore_dirs)
+        if path.name not in skip_names
+    ]
+    errors: list[str] = []
+    by_message: dict[tuple[str, str], Usage] = {}
+    for path in candidates:
+        if path.suffix.lower() in db_exts:
+            _read_opencode_db(path, by_message, errors)
+            continue
+        fallback = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+        default_session = path.parent.name if path.parent.name.startswith("ses") else path.stem
+        try:
+            try:
+                with path.open("rb") as handle:
+                    raw_bytes = handle.read()
+                raw_lower = raw_bytes.lower()
+                if b"token" not in raw_lower and b"usage" not in raw_lower and b"input" not in raw_lower:
+                    continue
+                content = raw_bytes.decode("utf-8", errors="replace")
+            except OSError as exc:
+                errors.append(f"{path}: {exc}")
+                continue
+
+            if path.suffix.lower() == ".json":
+                try:
+                    data = json.loads(content)
+                    for idx, (raw, context) in enumerate(nested_usage(data), 1):
+                        parsed = _context_usage("opencode", raw, context, fallback, default_session, f"{path.stem}-{idx}")
+                        if parsed:
+                            msg_id, usage = parsed
+                            key = (usage.session, msg_id)
+                            by_message[key] = _merge_usage(by_message[key], usage) if key in by_message else usage
+                    continue
+                except json.JSONDecodeError:
+                    pass
+
+            file_session = default_session
+            for line_no, line in enumerate(content.splitlines(), 1):
+                lower = line.lower()
+                for value in json_values(line):
+                    if isinstance(value, dict):
+                        found_session = value.get("sessionID") or value.get("sessionId") or value.get("session_id") or value.get("conversationId") or value.get("conversation_id")
+                        if found_session and isinstance(found_session, str):
+                            file_session = found_session
+                    if "token" not in lower and "usage" not in lower and "input" not in lower:
+                        continue
+                    for raw, context in nested_usage(value):
+                        parsed = _context_usage("opencode", raw, context, fallback, file_session, f"{path.stem}-L{line_no}")
+                        if parsed:
+                            msg_id, usage = parsed
+                            key = (usage.session, msg_id)
+                            by_message[key] = _merge_usage(by_message[key], usage) if key in by_message else usage
+        except Exception as exc:
+            errors.append(f"{path}: {exc}")
+    return list(by_message.values()), len(candidates), errors
+
+
 def parse_agy_quotas(payload: dict[str, Any]) -> list[Quota]:
     quotas: list[Quota] = []
     command = payload.get("command") or {}
@@ -503,31 +772,102 @@ def parse_copilot_quota(payload: dict[str, Any]) -> Quota | None:
         reset = parse_time(reset_date, observed) if isinstance(reset_date, str) else observed
         # Some Copilot CLI versions put the fetch time in resetDate.
         return Quota("copilot", "GitHub Copilot", label, percent / 100,
-                     reset if reset > observed else None, observed,
+                     reset if reset > observed + timedelta(minutes=5) else None, observed,
                      available_units=available, total_units=total)
     return None
 
 
-def copilot_quota(timeout: float = 8) -> tuple[Quota | None, str | None]:
-    executable = shutil.which("copilot")
+def _copilot_executable() -> str | None:
+    found = shutil.which("copilot")
+    if found and "copilot-shim" not in found:
+        return found
+    local_bin = Path("~/.local/bin/copilot").expanduser()
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
+    return found
+
+
+def _extract_jsonrpc_message(buffer: bytes, request_id: int = 1) -> tuple[dict[str, Any] | None, bytes]:
+    while True:
+        header_end = buffer.find(b"\r\n\r\n")
+        if header_end < 0:
+            return None, buffer
+        header_block = buffer[:header_end].decode("ascii", errors="replace")
+        content_length: int | None = None
+        for line in header_block.splitlines():
+            key, sep, value = line.partition(":")
+            if sep and key.strip().lower() == "content-length":
+                try:
+                    content_length = int(value.strip())
+                except ValueError:
+                    content_length = None
+                break
+        if content_length is None or content_length < 0:
+            buffer = buffer[header_end + 4:]
+            continue
+        frame_end = header_end + 4 + content_length
+        if len(buffer) < frame_end:
+            return None, buffer
+        body = buffer[header_end + 4:frame_end]
+        buffer = buffer[frame_end:]
+        try:
+            message = json.loads(body)
+        except ValueError:
+            continue
+        if isinstance(message, dict) and message.get("id") == request_id:
+            return message, buffer
+
+
+def copilot_quota(timeout: float = 15) -> tuple[Quota | None, str | None]:
+    executable = _copilot_executable()
     if not executable:
         return None, None
     request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "account.getQuota", "params": {}}).encode()
     frame = f"Content-Length: {len(request)}\r\n\r\n".encode() + request
+    process: subprocess.Popen[bytes] | None = None
+    selector = DefaultSelector()
+    response: dict[str, Any] | None = None
     try:
-        result = subprocess.run([executable, "--headless", "--no-auto-update", "--stdio"],
-                                input=frame, capture_output=True, timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired):
+        process = subprocess.Popen(
+            [executable, "--headless", "--no-auto-update", "--stdio"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        if process.stdin is None or process.stdout is None:
+            raise OSError("copilot stdio pipes are unavailable")
+        selector.register(process.stdout, EVENT_READ)
+        # Keep stdin open until the response frame arrives; closing stdin immediately
+        # causes Copilot CLI's Rust JSON-RPC server to begin teardown and drop slow responses.
+        process.stdin.write(frame)
+        process.stdin.flush()
+        deadline = monotonic() + timeout
+        buffer = b""
+        while monotonic() < deadline:
+            if not selector.select(max(0, deadline - monotonic())):
+                break
+            chunk = os.read(process.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            buffer += chunk
+            response, buffer = _extract_jsonrpc_message(buffer, request_id=1)
+            if response is not None:
+                break
+        if response is None:
+            if process.poll() not in (None, 0):
+                return None, "GitHub Copilot CLI could not retrieve the quota."
+            return None, "GitHub Copilot returned an unrecognized quota response."
+    except OSError:
         return None, "Could not retrieve the GitHub Copilot quota."
-    if result.returncode:
-        return None, "GitHub Copilot CLI could not retrieve the quota."
-    header, _, body = result.stdout.partition(b"\r\n\r\n")
-    try:
-        response = json.loads(body) if header.startswith(b"Content-Length:") else {}
-    except ValueError:
-        response = {}
-    if not isinstance(response, dict) or response.get("id") != 1:
-        return None, "GitHub Copilot returned an unrecognized quota response."
+    finally:
+        selector.close()
+        if process is not None:
+            if process.stdin is not None:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+            process.kill()
+            process.wait()
     if response.get("error"):
         return None, "GitHub Copilot could not retrieve the quota. Check that Copilot CLI is signed in."
     payload = response.get("result")
@@ -576,12 +916,22 @@ class Theme:
         self.dim = "\033[2m" if enabled else ""
         self.codex = "\033[38;5;81m" if enabled else ""
         self.agy = "\033[38;5;213m" if enabled else ""
+        self.claude = "\033[38;5;209m" if enabled else ""
+        self.opencode = "\033[38;5;141m" if enabled else ""
         self.green = "\033[38;5;121m" if enabled else ""
         self.amber = "\033[38;5;221m" if enabled else ""
         self.muted = "\033[38;5;245m" if enabled else ""
 
     def paint(self, text: str, color: str) -> str:
         return f"{color}{text}{self.reset}" if self.enabled else text
+
+    def source_color(self, source: str) -> str:
+        return {
+            "codex": self.codex,
+            "agy": self.agy,
+            "claude": self.claude,
+            "opencode": self.opencode,
+        }.get(source, self.agy)
 
 
 def visible_len(value: str) -> int:
@@ -621,7 +971,12 @@ def usage_payload(events: list[Usage], quotas: list[Quota], days: int, scanned: 
     return {
         "generated_at": datetime.now().astimezone().isoformat(),
         "period": {"start": start.isoformat(), "end": today.isoformat(), "days": days},
-        "sources": {"codex_files": scanned["codex"], "agy_files": scanned["agy"]},
+        "sources": {
+            "codex_files": scanned.get("codex", 0),
+            "agy_files": scanned.get("agy", 0),
+            "claude_files": scanned.get("claude", 0),
+            "opencode_files": scanned.get("opencode", 0),
+        },
         "totals": selected_totals,
         "change_percent": None if not previous_total else (selected_totals["total"] - previous_total) * 100 / previous_total,
         "sessions": len({(event.source, event.session) for event in selected}),
@@ -681,13 +1036,14 @@ def render(events: list[Usage], all_events: list[Usage], quotas: list[Quota], da
         out.append(f"  Peak: {peak.strftime('%m/%d')} with {compact(daily[peak])} tokens")
     out += ["", f"  {theme.paint('BY TOOL', theme.bold)}"]
     max_source = max(by_source.values(), default=0)
-    for source, color in (("codex", theme.codex), ("agy", theme.agy)):
+    for source in SOURCES:
+        color = theme.source_color(source)
         value = by_source[source]
         percentage = 0 if not current_total["total"] else value * 100 / current_total["total"]
-        out.append(f"  {theme.paint(source.upper().ljust(7), color)} {theme.paint(bar(value, max_source), color)}  {compact(value):>7}  {percentage:5.1f}%")
+        out.append(f"  {theme.paint(source.upper().ljust(8), color)} {theme.paint(bar(value, max_source), color)}  {compact(value):>7}  {percentage:5.1f}%")
     out += ["", f"  {theme.paint('QUOTA USAGE', theme.bold)}"]
     if quotas:
-        quota_colors = {"codex": theme.codex, "agy": theme.agy, "copilot": theme.green}
+        quota_colors = {"codex": theme.codex, "agy": theme.agy, "claude": theme.claude, "opencode": theme.opencode, "copilot": theme.green}
         for quota in quotas:
             color = quota_colors.get(quota.source, theme.agy)
             reset = ""
@@ -711,7 +1067,7 @@ def render(events: list[Usage], all_events: list[Usage], quotas: list[Quota], da
     if top_models:
         max_model = top_models[0][1]
         for (source, model), value in top_models:
-            color = theme.codex if source == "codex" else theme.agy
+            color = theme.source_color(source)
             label = f"{source} · {model}"[:34]
             out.append(f"  {pad(theme.paint(label, color), 36)} {bar(value, max_model, 14)}  {compact(value):>7}")
     else:
@@ -720,19 +1076,27 @@ def render(events: list[Usage], all_events: list[Usage], quotas: list[Quota], da
     out += ["", f"  {theme.paint('EFFICIENCY', theme.bold)}", f"  Cache-to-input ratio  {bar(round(cache_rate), 100, 24, '█')}  {cache_rate:.1f}%"]
     if not by_source["agy"]:
         out += ["", f"  {theme.paint('AGY', theme.agy)}  {theme.paint('No readable historical counters are exposed by this installation.', theme.muted)}",
-                f"       {theme.paint(str(scanned['agy']) + ' JSON/log files scanned; use --agy-path to add an export.', theme.muted)}"]
-    out += [line, f"  {theme.paint('Sources: ' + str(scanned['codex']) + ' Codex sessions · ' + str(scanned['agy']) + ' Agy files · local history', theme.dim)}", ""]
+                f"       {theme.paint(str(scanned.get('agy', 0)) + ' JSON/log files scanned; use --agy-path to add an export.', theme.muted)}"]
+    sources_line = (
+        f"Sources: {scanned.get('codex', 0)} Codex sessions · "
+        f"{scanned.get('agy', 0)} Agy files · "
+        f"{scanned.get('claude', 0)} Claude files · "
+        f"{scanned.get('opencode', 0)} OpenCode files · local history"
+    )
+    out += [line, f"  {theme.paint(sources_line, theme.dim)}", ""]
     return "\n".join(out)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Local Codex and Agy token dashboard")
+    parser = argparse.ArgumentParser(description="Local Codex, Agy, Claude, and OpenCode token dashboard")
     parser.add_argument("--days", type=int, default=30, help="visible period (default: 30)")
     parser.add_argument("--all", action="store_true", help="show all available history")
     parser.add_argument("--json", action="store_true", help="output normalized events as JSON")
     parser.add_argument("--no-color", action="store_true", help="disable ANSI colors")
     parser.add_argument("--codex-path", type=Path, default=Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser() / "sessions", help="alternative Codex sessions directory")
     parser.add_argument("--agy-path", type=Path, action="append", default=[], help="additional Agy JSON/JSONL/log path")
+    parser.add_argument("--claude-path", type=Path, action="append", default=[], help="additional Claude JSON/JSONL path")
+    parser.add_argument("--opencode-path", type=Path, action="append", default=[], help="additional OpenCode database or JSON path")
     parser.add_argument("--no-live-quota", action="store_true", help="use stored quota snapshots instead of retrieving current quotas")
     return parser
 
@@ -744,20 +1108,23 @@ def main() -> int:
         return 2
     codex, codex_files, codex_errors = codex_events(args.codex_path)
     agy, agy_files, agy_errors = agy_events([*DEFAULT_AGY_PATHS, *args.agy_path])
+    claude, claude_files, claude_errors = claude_events([*DEFAULT_CLAUDE_PATHS, *args.claude_path])
+    opencode, opencode_files, opencode_errors = opencode_events([*DEFAULT_OPENCODE_PATHS, *args.opencode_path])
     quotas, quota_warnings = collect_quotas(args.codex_path, not args.no_live_quota)
-    events = sorted([*codex, *agy], key=lambda event: event.timestamp)
+    events = sorted([*codex, *agy, *claude, *opencode], key=lambda event: event.timestamp)
+    scanned = {"codex": codex_files, "agy": agy_files, "claude": claude_files, "opencode": opencode_files}
+    file_errors = [*codex_errors, *agy_errors, *claude_errors, *opencode_errors]
     if args.all and events:
         first = min(local_day(e.timestamp) for e in events)
         args.days = max(1, (datetime.now().astimezone().date() - first).days + 1)
     if args.json:
-        payload = usage_payload(events, quotas, args.days, {"codex": codex_files, "agy": agy_files},
-                                [*codex_errors, *agy_errors, *quota_warnings])
+        payload = usage_payload(events, quotas, args.days, scanned, [*file_errors, *quota_warnings])
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     color = not args.no_color and (sys.stdout.isatty() or os.environ.get("FORCE_COLOR") == "1") and os.environ.get("NO_COLOR") is None
-    print(render(events, events, quotas, args.days, {"codex": codex_files, "agy": agy_files}, Theme(color)))
-    if codex_errors or agy_errors:
-        print(f"Warning: could not read {len(codex_errors) + len(agy_errors)} files.", file=sys.stderr)
+    print(render(events, events, quotas, args.days, scanned, Theme(color)))
+    if file_errors:
+        print(f"Warning: could not read {len(file_errors)} files.", file=sys.stderr)
     for warning in quota_warnings:
         print(f"Warning: {warning}", file=sys.stderr)
     return 0
