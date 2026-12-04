@@ -15,6 +15,9 @@ from token_usage import (
     claude_events,
     codex_events,
     codex_quotas,
+    format_countdown,
+    format_cycle,
+    format_reset_when,
     metric_dict,
     opencode_events,
     parse_agy_quotas,
@@ -121,6 +124,7 @@ class UsageTest(unittest.TestCase):
             self.assertEqual(len(quotas), 1)
             self.assertEqual(quotas[0].remaining, 0.75)
             self.assertEqual(quotas[0].name, "Weekly")
+            self.assertEqual(quotas[0].window_minutes, 10080)
             self.assertEqual(quotas[0].observed_at, datetime(2026, 8, 11, 10, tzinfo=timezone.utc))
 
     def test_codex_live_quota_response(self):
@@ -130,6 +134,7 @@ class UsageTest(unittest.TestCase):
         self.assertEqual(len(quotas), 1)
         self.assertEqual(quotas[0].remaining, 0.92)
         self.assertEqual(quotas[0].name, "Weekly")
+        self.assertEqual(quotas[0].window_minutes, 10080)
 
     def test_agy_remaining_quota(self):
         payload = {"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [{
@@ -140,6 +145,7 @@ class UsageTest(unittest.TestCase):
         self.assertEqual(quotas[0].remaining, 0.84)
         self.assertEqual(quotas[0].source, "agy")
         self.assertEqual(quotas[0].name, "Weekly")
+        self.assertEqual(quotas[0].window_minutes, 10080)
 
     def test_zero_bar_is_empty(self):
         self.assertEqual(bar(0, 100, 5), "·····")
@@ -208,6 +214,55 @@ class UsageTest(unittest.TestCase):
         output = render([], [], [Quota("codex", "Codex", "Weekly", 0.90)], 1,
                         {"codex": 0, "agy": 0}, Theme(False))
         self.assertIn("10.0% used · 90.0% available", output)
+
+    def test_cycle_countdown_and_reset_when_formatting(self):
+        self.assertIsNone(format_cycle(None))
+        self.assertIsNone(format_cycle(0))
+        self.assertEqual(format_cycle(45), "45m")
+        self.assertEqual(format_cycle(300), "5h")
+        self.assertEqual(format_cycle(10080), "7d")
+        self.assertEqual(format_countdown(timedelta(days=5, hours=20, minutes=10)), "in 5d 20h")
+        self.assertEqual(format_countdown(timedelta(hours=3, minutes=25)), "in 3h 25m")
+        self.assertEqual(format_countdown(timedelta(seconds=0)), "expired")
+        self.assertEqual(format_countdown(timedelta(minutes=-5)), "expired")
+
+        now = datetime(2026, 12, 4, 13, 0).astimezone()
+        self.assertEqual(format_reset_when(now + timedelta(hours=3), now), f"Today {(now + timedelta(hours=3)).strftime('%H:%M')}")
+        tomorrow = now + timedelta(days=1)
+        self.assertEqual(format_reset_when(tomorrow, now), f"Tomorrow {tomorrow.strftime('%H:%M')}")
+        future = now + timedelta(days=6)
+        self.assertEqual(format_reset_when(future, now), future.strftime("%a %b %d %H:%M"))
+
+    def test_render_renewal_calendar_with_and_without_color(self):
+        now = datetime(2026, 12, 4, 13, 0).astimezone()
+        quotas = [
+            Quota("codex", "Codex", "5 hours", 0.74, reset_time=now + timedelta(hours=3, minutes=25),
+                  observed_at=now - timedelta(minutes=30), window_minutes=300),
+            Quota("codex", "Codex", "Weekly", 0.78, reset_time=now + timedelta(days=5, hours=20),
+                  observed_at=now - timedelta(minutes=30), window_minutes=10080),
+            Quota("copilot", "GitHub Copilot", "AI credits", 0.50, reset_time=now + timedelta(days=25),
+                  available_units=150, total_units=300),
+            Quota("agy", "Agy", "Weekly", 0.10, reset_time=now - timedelta(hours=2), window_minutes=10080),
+        ]
+        scanned = {"codex": 1, "agy": 1, "claude": 0, "opencode": 0}
+        plain = render([], [], quotas, 7, scanned, Theme(False), now=now)
+        self.assertNotIn("\033[", plain)
+        self.assertIn("RENEWAL CALENDAR", plain)
+        self.assertIn("[04]", plain)
+        self.assertIn("10*", plain)
+        self.assertIn("●", plain)
+        self.assertIn("◈", plain)
+        self.assertIn("╰", plain)
+        self.assertIn("→", plain)
+        self.assertIn("in 3h 25m", plain)
+        self.assertIn("in 5d 20h", plain)
+        self.assertIn("expired", plain)
+        self.assertIn("Updated 30m ago", plain)
+
+        colored = render([], [], quotas, 7, scanned, Theme(True), now=now)
+        self.assertIn("\033[", colored)
+        cal_part = colored.split("RENEWAL CALENDAR", 1)[1]
+        self.assertIn("\033[", cal_part)
 
     def test_claude_jsonl_usage_and_streaming_deduplication(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -76,6 +76,7 @@ class Quota:
     observed_at: datetime | None = None
     available_units: float | None = None
     total_units: float | None = None
+    window_minutes: int | None = None
 
 
 def number(value: Any) -> int:
@@ -269,10 +270,10 @@ def codex_quotas(root: Path) -> list[Quota]:
         if not isinstance(bucket, dict) or bucket.get("used_percent") is None:
             continue
         minutes = number(bucket.get("window_minutes"))
-        name = "Weekly" if minutes == 10080 else ("5 hours" if minutes == 300 else fallback)
+        name = "Weekly" if minutes == 10080 else ("5 hours" if minutes == 300 else (format_cycle(minutes) if minutes else fallback))
         reset = parse_time(bucket.get("resets_at")) if bucket.get("resets_at") else None
         remaining = max(0.0, min(1.0, 1 - float(bucket["used_percent"]) / 100))
-        quotas.append(Quota("codex", "Codex", name, remaining, reset, latest[0]))
+        quotas.append(Quota("codex", "Codex", name, remaining, reset, latest[0], window_minutes=minutes or None))
     return quotas
 
 
@@ -286,10 +287,10 @@ def parse_codex_live_quotas(value: dict[str, Any]) -> list[Quota]:
         if not isinstance(bucket, dict) or bucket.get("usedPercent") is None:
             continue
         minutes = number(bucket.get("windowDurationMins"))
-        name = "Weekly" if minutes == 10080 else ("5 hours" if minutes == 300 else fallback)
+        name = "Weekly" if minutes == 10080 else ("5 hours" if minutes == 300 else (format_cycle(minutes) if minutes else fallback))
         reset = parse_time(bucket.get("resetsAt")) if bucket.get("resetsAt") else None
         used = max(0.0, min(1.0, float(bucket["usedPercent"]) / 100))
-        quotas.append(Quota("codex", "Codex", name, 1 - used, reset, observed))
+        quotas.append(Quota("codex", "Codex", name, 1 - used, reset, observed, window_minutes=minutes or None))
     return quotas
 
 
@@ -725,8 +726,10 @@ def parse_agy_quotas(payload: dict[str, Any]) -> list[Quota]:
             reset = parse_time(bucket.get("reset_time")) if bucket.get("reset_time") else None
             window = bucket.get("window")
             name = "Weekly" if window == "weekly" else ("5 hours" if window == "5h" else str(bucket.get("name") or window or "Limit"))
+            window_minutes = 10080 if window == "weekly" else (300 if window == "5h" else None)
             quotas.append(Quota("agy", str(group.get("name") or "Agy"), name,
-                                max(0.0, min(1.0, float(bucket["remaining_fraction"]))), reset))
+                                max(0.0, min(1.0, float(bucket["remaining_fraction"]))), reset,
+                                window_minutes=window_minutes))
     return quotas
 
 
@@ -920,6 +923,7 @@ class Theme:
         self.opencode = "\033[38;5;141m" if enabled else ""
         self.green = "\033[38;5;121m" if enabled else ""
         self.amber = "\033[38;5;221m" if enabled else ""
+        self.red = "\033[38;5;203m" if enabled else ""
         self.muted = "\033[38;5;245m" if enabled else ""
 
     def paint(self, text: str, color: str) -> str:
@@ -932,6 +936,22 @@ class Theme:
             "claude": self.claude,
             "opencode": self.opencode,
         }.get(source, self.agy)
+
+    def quota_color(self, source: str) -> str:
+        return {
+            "codex": self.codex,
+            "agy": self.agy,
+            "claude": self.claude,
+            "opencode": self.opencode,
+            "copilot": self.green,
+        }.get(source, self.agy)
+
+    def usage_color(self, used: float) -> str:
+        if used >= 0.85:
+            return self.red
+        if used >= 0.60:
+            return self.amber
+        return self.green
 
 
 def visible_len(value: str) -> int:
@@ -951,6 +971,220 @@ def spark(values: list[int]) -> str:
     chars = "▁▂▃▄▅▆▇█"
     maximum = max(values, default=0)
     return "".join(chars[0 if maximum == 0 else round((len(chars) - 1) * value / maximum)] for value in values)
+
+
+def format_cycle(window_minutes: int | None) -> str | None:
+    if not window_minutes or window_minutes <= 0:
+        return None
+    if window_minutes >= 1440 and window_minutes % 1440 == 0:
+        return f"{window_minutes // 1440}d"
+    if window_minutes >= 60 and window_minutes % 60 == 0:
+        return f"{window_minutes // 60}h"
+    return f"{window_minutes}m"
+
+
+def quota_window_minutes(quota: Quota) -> int | None:
+    if quota.window_minutes and quota.window_minutes > 0:
+        return quota.window_minutes
+    lower = quota.name.lower()
+    if "week" in lower:
+        return 10080
+    if "5h" in lower or "5 hour" in lower:
+        return 300
+    return None
+
+
+def format_countdown(delta: timedelta) -> str:
+    total_seconds = int(delta.total_seconds())
+    if total_seconds <= 0:
+        return "expired"
+    days, rem = divmod(total_seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    if days > 0:
+        return f"in {days}d {hours}h" if hours else f"in {days}d"
+    if hours > 0:
+        return f"in {hours}h {minutes}m" if minutes else f"in {hours}h"
+    return f"in {max(1, minutes)}m"
+
+
+def format_reset_when(reset: datetime, now: datetime) -> str:
+    reset_local = reset.astimezone()
+    now_local = now.astimezone()
+    reset_date = reset_local.date()
+    today = now_local.date()
+    if reset_date == today:
+        return f"Today {reset_local.strftime('%H:%M')}"
+    if reset_date == today + timedelta(days=1):
+        return f"Tomorrow {reset_local.strftime('%H:%M')}"
+    return reset_local.strftime("%a %b %d %H:%M")
+
+
+def format_age(observed: datetime, now: datetime) -> str:
+    secs = max(0, int((now - observed).total_seconds()))
+    if secs < 60:
+        return "just now"
+    if secs < 3600:
+        return f"{secs // 60}m ago"
+    if secs < 86400:
+        return f"{secs // 3600}h ago"
+    return f"{secs // 86400}d ago"
+
+
+def _countdown_color(delta: timedelta, theme: Theme) -> str:
+    total_seconds = delta.total_seconds()
+    if total_seconds <= 0:
+        return theme.red
+    if total_seconds < 86400:
+        return theme.amber
+    return theme.green
+
+
+def render_renewal_calendar(quotas: list[Quota], now: datetime, width: int, theme: Theme) -> list[str]:
+    active_quotas = [quota for quota in quotas if quota.reset_time is not None]
+    if not active_quotas:
+        return []
+    now_local = now.astimezone()
+    today = now_local.date()
+    col_w = 5
+    num_cols = max(8, min(14, (width - 34) // col_w))
+
+    candidate_starts: list[date] = []
+    future_multiday_resets: list[date] = []
+    for quota in active_quotas:
+        assert quota.reset_time is not None
+        reset_local = quota.reset_time.astimezone()
+        reset_date = reset_local.date()
+        wm = quota_window_minutes(quota)
+        is_multiday = (wm is not None and wm >= 1440) or reset_date > today
+        if is_multiday and reset_date >= today:
+            future_multiday_resets.append(reset_date)
+        if is_multiday and wm:
+            cycle_start = (reset_local - timedelta(minutes=wm)).date()
+            if (today - timedelta(days=3)) <= cycle_start < today:
+                candidate_starts.append(cycle_start)
+
+    strip_start = today - timedelta(days=1)
+    if candidate_starts:
+        pulled = max(today - timedelta(days=3), min(candidate_starts))
+        earliest_future = min(future_multiday_resets, default=None)
+        if earliest_future is None or (earliest_future - pulled).days < num_cols:
+            strip_start = pulled
+
+    strip_dates = [strip_start + timedelta(days=i) for i in range(num_cols)]
+    first_d, last_d = strip_dates[0], strip_dates[-1]
+    if (first_d.year, first_d.month) == (last_d.year, last_d.month):
+        month_span = first_d.strftime("%b %Y")
+    elif first_d.year == last_d.year:
+        month_span = f"{first_d.strftime('%b')} – {last_d.strftime('%b %Y')}"
+    else:
+        month_span = f"{first_d.strftime('%b %Y')} – {last_d.strftime('%b %Y')}"
+
+    reset_day_colors: dict[date, str] = {}
+    for multiday_pass in (True, False):
+        for quota in active_quotas:
+            assert quota.reset_time is not None
+            reset_local = quota.reset_time.astimezone()
+            reset_date = reset_local.date()
+            if reset_date not in strip_dates:
+                continue
+            wm = quota_window_minutes(quota)
+            is_multiday = (wm is not None and wm >= 1440) or reset_date > today
+            if is_multiday == multiday_pass:
+                reset_day_colors.setdefault(reset_date, theme.quota_color(quota.source))
+
+    weekday_cells = []
+    day_cells = []
+    for d in strip_dates:
+        wday = d.strftime("%a").center(col_w)
+        if d == today:
+            weekday_cells.append(theme.paint(wday, theme.bold + theme.amber))
+            marker = f"[{d.day:02d}]*" if d in reset_day_colors else f"[{d.day:02d}] "
+            day_cells.append(theme.paint(marker, theme.bold + theme.amber))
+        elif d in reset_day_colors:
+            weekday_cells.append(theme.paint(wday, theme.muted))
+            day_cells.append(theme.paint(f" {d.day:02d}* ", theme.bold + reset_day_colors[d]))
+        else:
+            weekday_cells.append(theme.paint(wday, theme.muted))
+            day_cells.append(theme.paint(f" {d.day:02d}  ", theme.dim))
+
+    lines = [
+        f"  {theme.paint('RENEWAL CALENDAR', theme.bold)} {theme.paint(f'· {month_span}', theme.muted)}",
+        f"  {''.join(weekday_cells)}",
+        f"  {''.join(day_cells)}",
+    ]
+
+    strip_len = num_cols * col_w
+    today_col = (today - strip_start).days
+    today_center = today_col * col_w + 2
+
+    short_notes: list[str] = []
+    long_bars: list[str] = []
+    beyond_notes: list[str] = []
+
+    for quota in active_quotas:
+        assert quota.reset_time is not None
+        reset_local = quota.reset_time.astimezone()
+        delta = reset_local - now_local
+        countdown = format_countdown(delta)
+        wm = quota_window_minutes(quota)
+        cycle = format_cycle(wm)
+        pcolor = theme.quota_color(quota.source)
+        ccolor = _countdown_color(delta, theme)
+        end_col = (reset_local.date() - strip_start).days
+
+        if reset_local.date() == today or (wm is not None and wm < 1440 and 0 < delta.total_seconds() < 86400):
+            short_label = f"{quota.group} {cycle or quota.name}"
+            short_notes.append(
+                f"  {' ' * today_center}{theme.paint('╰', pcolor)} "
+                f"{theme.paint(short_label, pcolor)} resets {format_reset_when(reset_local, now_local)} "
+                f"({theme.paint(countdown, ccolor)})"
+            )
+        elif end_col >= num_cols or reset_local.date() < today or end_col < 0:
+            beyond_notes.append(
+                f"  {theme.paint('→', pcolor)} {theme.paint(f'{quota.group} · {quota.name}', pcolor)} "
+                f"renews {format_reset_when(reset_local, now_local)} ({theme.paint(countdown, ccolor)})"
+            )
+        else:
+            end_center = end_col * col_w + 2
+            started_before = False
+            if wm:
+                cycle_start = (reset_local - timedelta(minutes=wm)).date()
+                start_col = (cycle_start - strip_start).days
+                if start_col < 0:
+                    start_center = 0
+                    started_before = True
+                else:
+                    start_center = min(today_center, start_col * col_w + 2)
+            else:
+                start_center = today_center
+
+            elapsed_len = max(0, today_center - start_center)
+            if elapsed_len > 0:
+                elapsed_chars = ("←" + "▓" * (elapsed_len - 1)) if started_before else ("▓" * elapsed_len)
+                elapsed_str = theme.paint(elapsed_chars, theme.dim + pcolor)
+            else:
+                elapsed_str = ""
+            today_str = theme.paint("●", theme.bold + theme.amber)
+            rem_len = max(0, end_center - today_center - 1)
+            rem_str = theme.paint("━" * rem_len, pcolor) if rem_len else ""
+            end_char = "×" if delta.total_seconds() <= 0 else "◈"
+            end_color = theme.bold + (theme.red if delta.total_seconds() <= 0 else pcolor)
+            end_str = theme.paint(end_char, end_color)
+            strip_line = (
+                f"{' ' * start_center}{elapsed_str}{today_str}{rem_str}{end_str}"
+                f"{' ' * max(0, strip_len - end_center - 1)}"
+            )
+            cycle_desc = f"{cycle} cycle" if cycle else quota.name
+            long_bars.append(
+                f"  {strip_line}  {theme.paint(quota.group, pcolor)} "
+                f"{theme.paint(cycle_desc, theme.muted)} · {theme.paint(countdown, ccolor)}"
+            )
+
+    lines.extend(long_bars)
+    lines.extend(short_notes)
+    lines.extend(beyond_notes)
+    return lines
 
 
 def usage_payload(events: list[Usage], quotas: list[Quota], days: int, scanned: dict[str, int], warnings: list[str]) -> dict[str, Any]:
@@ -997,8 +1231,9 @@ def usage_payload(events: list[Usage], quotas: list[Quota], days: int, scanned: 
     }
 
 
-def render(events: list[Usage], all_events: list[Usage], quotas: list[Quota], days: int, scanned: dict[str, int], theme: Theme) -> str:
-    today = datetime.now().astimezone().date()
+def render(events: list[Usage], all_events: list[Usage], quotas: list[Quota], days: int, scanned: dict[str, int], theme: Theme, now: datetime | None = None) -> str:
+    now_local = (now or datetime.now().astimezone()).astimezone()
+    today = now_local.date()
     start = today - timedelta(days=days - 1)
     previous_start = start - timedelta(days=days)
     current = [e for e in events if start <= local_day(e.timestamp) <= today]
@@ -1043,23 +1278,41 @@ def render(events: list[Usage], all_events: list[Usage], quotas: list[Quota], da
         out.append(f"  {theme.paint(source.upper().ljust(8), color)} {theme.paint(bar(value, max_source), color)}  {compact(value):>7}  {percentage:5.1f}%")
     out += ["", f"  {theme.paint('QUOTA USAGE', theme.bold)}"]
     if quotas:
-        quota_colors = {"codex": theme.codex, "agy": theme.agy, "claude": theme.claude, "opencode": theme.opencode, "copilot": theme.green}
+        labels: list[str] = []
         for quota in quotas:
-            color = quota_colors.get(quota.source, theme.agy)
+            cycle = format_cycle(quota_window_minutes(quota))
+            if cycle and quota.name.lower() in ("weekly", "5 hours", cycle.lower()):
+                raw_label = f"{quota.group} [{cycle}]"
+            elif cycle:
+                raw_label = f"{quota.group} · {quota.name} [{cycle}]"
+            else:
+                raw_label = f"{quota.group} · {quota.name}"
+            labels.append(raw_label[:34])
+        label_width = min(36, max(20, max((len(lbl) for lbl in labels), default=20) + 2))
+        for quota, label in zip(quotas, labels):
+            color = theme.quota_color(quota.source)
             reset = ""
             if quota.reset_time:
-                reset = f"  resets {quota.reset_time.astimezone().strftime('%m/%d %H:%M')}"
-            label = f"{quota.group} · {quota.name}"[:43]
-            observed = ""
-            if quota.observed_at:
-                observed = f"  updated {quota.observed_at.astimezone().strftime('%m/%d %H:%M')}"
+                reset_local = quota.reset_time.astimezone()
+                delta = reset_local - now_local
+                countdown = format_countdown(delta)
+                ccolor = _countdown_color(delta, theme)
+                reset = f"  {theme.paint(countdown, ccolor)} ({format_reset_when(reset_local, now_local)})"
             used = 1 - quota.remaining
             balance = f"{quota.remaining:.1%} available"
             if quota.available_units is not None and quota.total_units is not None:
                 available = f"{quota.available_units:,.2f}".rstrip("0").rstrip(".")
                 total = f"{quota.total_units:,.2f}".rstrip("0").rstrip(".")
                 balance += f" ({available} / {total})"
-            out.append(f"  {pad(theme.paint(label, color), 45)} {bar(round(used * 100), 100, 14, '█')}  {used:5.1%} used · {balance}{reset}{observed}")
+            bar_str = theme.paint(bar(round(used * 100), 100, 14, "█"), theme.usage_color(used))
+            out.append(f"  {pad(theme.paint(label, color), label_width)} {bar_str}  {used:5.1%} used · {balance}{reset}")
+        calendar_lines = render_renewal_calendar(quotas, now_local, width, theme)
+        if calendar_lines:
+            out.append("")
+            out.extend(calendar_lines)
+        observed_times = [quota.observed_at.astimezone() for quota in quotas if quota.observed_at is not None]
+        if observed_times:
+            out.append(f"  {theme.paint(f'Updated {format_age(max(observed_times), now_local)}', theme.dim)}")
     else:
         out.append(f"  {theme.paint('No quota information available.', theme.muted)}")
     out += ["", f"  {theme.paint('MODELS', theme.bold)}"]
