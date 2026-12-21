@@ -6,24 +6,34 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from token_usage import (
+    ProjectInfo,
+    ProjectSighting,
     Quota,
     Theme,
     Usage,
     _extract_jsonrpc_message,
+    aggregate_projects,
     agy_events,
+    agy_projects,
     bar,
+    build_parser,
     claude_events,
+    claude_projects,
     codex_events,
+    codex_projects,
     codex_quotas,
     format_countdown,
     format_cycle,
     format_reset_when,
     metric_dict,
     opencode_events,
+    opencode_projects,
     parse_agy_quotas,
     parse_codex_live_quotas,
     parse_copilot_quota,
+    projects_payload,
     render,
+    render_projects,
     totals,
     usage_payload,
 )
@@ -380,6 +390,196 @@ class UsageTest(unittest.TestCase):
             self.assertEqual(by_session["ses_oc_2"].output, 80)
             self.assertEqual(by_session["ses_oc_2"].reasoning, 20)
             self.assertEqual(by_session["ses_oc_2"].total, 1000)
+
+    def test_codex_projects_extracts_cwd_and_workspace_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s1 = root / "s1.jsonl"
+            s1.write_text("\n".join([
+                json.dumps({
+                    "timestamp": "2026-12-01T10:00:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "codex-s1",
+                        "cwd": "/tmp/repo-a/",
+                        "runtime_workspace_roots": ["/tmp/repo-b"],
+                    },
+                }),
+                json.dumps({
+                    "timestamp": "2026-12-01T11:00:00Z",
+                    "type": "turn_context",
+                    "payload": {"cwd": "/tmp/repo-c"},
+                }),
+            ]))
+            sightings, count, errors = codex_projects(root)
+            self.assertEqual((count, errors), (1, []))
+            by_path = {s.path: s for s in sightings}
+            self.assertEqual(set(by_path), {"/tmp/repo-a", "/tmp/repo-b", "/tmp/repo-c"})
+            self.assertEqual(by_path["/tmp/repo-a"].session, "codex-s1")
+            self.assertEqual(by_path["/tmp/repo-a"].timestamp, datetime(2026, 12, 1, 11, tzinfo=timezone.utc))
+
+    def test_agy_projects_reads_sqlite_and_history_jsonl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, last_modified_time TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                ("agy-1", json.dumps(["file:///tmp/my%20project"]), "2026-12-02 12:30:00.123456789+00:00"),
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                ("agy-2", json.dumps(["file:///tmp/sentinel-project"]), "0001-01-01 00:00:00+00:00"),
+            )
+            conn.commit()
+            conn.close()
+
+            history = root / "history.jsonl"
+            history.write_text(json.dumps({
+                "workspace": "/tmp/from-history",
+                "timestamp": "2026-12-03T09:00:00Z",
+                "sessionId": "hist-1",
+            }) + "\n")
+
+            sightings, count, errors = agy_projects([root])
+            self.assertEqual((count, errors), (2, []))
+            by_path = {s.path: s for s in sightings}
+            self.assertEqual(set(by_path), {"/tmp/my project", "/tmp/sentinel-project", "/tmp/from-history"})
+            self.assertEqual(by_path["/tmp/my project"].timestamp, datetime(2026, 12, 2, 12, 30, 0, 123456, tzinfo=timezone.utc))
+            self.assertIsNone(by_path["/tmp/sentinel-project"].timestamp)
+            self.assertEqual(by_path["/tmp/from-history"].session, "hist-1")
+
+    def test_claude_projects_reads_cwd_and_falls_back_to_dir_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p1_dir = root / "projects" / "-tmp-encoded-a"
+            p1_dir.mkdir(parents=True)
+            (p1_dir / "s1.jsonl").write_text(json.dumps({
+                "sessionId": "cs-1",
+                "cwd": "/tmp/real-claude-repo",
+                "timestamp": "2026-12-04T08:00:00Z",
+            }) + "\n")
+
+            p2_dir = root / "projects" / "-tmp-encoded-fallback"
+            p2_dir.mkdir(parents=True)
+            (p2_dir / "s2.jsonl").write_text(json.dumps({
+                "sessionId": "cs-2",
+                "timestamp": "2026-12-04T09:00:00Z",
+            }) + "\n")
+
+            sightings, count, errors = claude_projects([root])
+            self.assertEqual((count, errors), (2, []))
+            by_path = {s.path: s for s in sightings}
+            self.assertEqual(set(by_path), {"/tmp/real-claude-repo", "-tmp-encoded-fallback"})
+            self.assertEqual(by_path["/tmp/real-claude-repo"].session, "cs-1")
+            self.assertEqual(by_path["-tmp-encoded-fallback"].session, "cs-2")
+
+    def test_opencode_projects_reads_sqlite_and_flat_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "opencode.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE project (id TEXT, worktree TEXT, time_active INTEGER, time_updated INTEGER, time_created INTEGER)")
+            conn.execute("INSERT INTO project VALUES ('p1', '/tmp/oc-db-proj', 1796200000000, NULL, NULL)")
+            conn.execute("CREATE TABLE session_v2 (id TEXT, directory TEXT, path TEXT, time_updated INTEGER, time_created INTEGER)")
+            conn.execute("INSERT INTO session_v2 VALUES ('ses_1', '/tmp/oc-db-proj', NULL, 1796300000000, NULL)")
+            conn.commit()
+            conn.close()
+
+            proj_dir = root / "storage" / "project"
+            proj_dir.mkdir(parents=True)
+            (proj_dir / "p2.json").write_text(json.dumps({
+                "id": "p2",
+                "worktree": "/tmp/oc-flat-proj",
+                "time": {"updated": 1796250000000},
+            }))
+
+            ses_dir = root / "storage" / "session" / "p2"
+            ses_dir.mkdir(parents=True)
+            (ses_dir / "ses_2.json").write_text(json.dumps({
+                "id": "ses_2",
+                "directory": "/tmp/oc-flat-proj",
+                "time": {"updated": 1796260000000},
+            }))
+
+            sightings, count, errors = opencode_projects([root])
+            self.assertEqual((count, errors), (3, []))
+            paths = {s.path for s in sightings}
+            self.assertEqual(paths, {"/tmp/oc-db-proj", "/tmp/oc-flat-proj"})
+            sessions = {s.session for s in sightings if s.session}
+            self.assertEqual(sessions, {"ses_1", "ses_2"})
+
+    def test_aggregate_projects_dedupes_filters_and_sorts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = str(Path(tmp))
+            missing = str(Path(tmp) / "does-not-exist")
+            t1 = datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
+            t2 = datetime(2026, 12, 5, 10, tzinfo=timezone.utc)
+            sightings = [
+                ProjectSighting("opencode", existing, "oc-1", t1),
+                ProjectSighting("codex", existing, "cx-1", t2),
+                ProjectSighting("codex", existing, "cx-1", t1),
+                ProjectSighting("agy", missing, "ag-1", None),
+            ]
+            all_projects = aggregate_projects(sightings)
+            self.assertEqual([p.path for p in all_projects], [existing, missing])
+            self.assertEqual(all_projects[0].sources, ["codex", "opencode"])
+            self.assertEqual(all_projects[0].sessions, 2)
+            self.assertEqual(all_projects[0].last_seen, t2)
+            self.assertTrue(all_projects[0].exists)
+            self.assertFalse(all_projects[1].exists)
+            self.assertIsNone(all_projects[1].last_seen)
+
+            only_agy = aggregate_projects(sightings, source_filter=["agy"])
+            self.assertEqual([p.path for p in only_agy], [missing])
+
+    def test_projects_payload_and_render_output(self):
+        now = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+        projects = [
+            ProjectInfo(path="/tmp/alpha", name="alpha", sources=["codex", "agy"], sessions=3, last_seen=now - timedelta(hours=2), exists=True),
+            ProjectInfo(path="/tmp/beta", name="beta", sources=["opencode"], sessions=0, last_seen=None, exists=False),
+        ]
+        scanned = {"codex": 10, "agy": 5, "claude": 0, "opencode": 2}
+        payload = projects_payload(projects, scanned, [])
+        self.assertEqual(payload["total_projects"], 2)
+        self.assertEqual(payload["by_source"], {"codex": 1, "agy": 1, "claude": 0, "opencode": 1})
+        self.assertEqual(payload["projects"][0]["last_seen"], (now - timedelta(hours=2)).isoformat())
+        self.assertIsNone(payload["projects"][1]["last_seen"])
+
+        plain = render_projects(projects, scanned, Theme(False), now=now)
+        self.assertNotIn("\033[", plain)
+        self.assertIn("visible projects", plain)
+        self.assertIn("/tmp/alpha", plain)
+        self.assertIn("3 sessions", plain)
+        self.assertIn("2h ago", plain)
+        self.assertIn("(missing)", plain)
+
+        colored = render_projects(projects, scanned, Theme(True), now=now)
+        self.assertIn("\033[", colored)
+
+        empty = render_projects([], scanned, Theme(False), now=now)
+        self.assertIn("No visible projects found.", empty)
+
+    def test_build_parser_supports_default_and_projects_subcommand(self):
+        parser = build_parser()
+        default_args = parser.parse_args(["--days", "7", "--no-color"])
+        self.assertIsNone(default_args.command)
+        self.assertEqual(default_args.days, 7)
+        self.assertTrue(default_args.no_color)
+
+        after = parser.parse_args(["projects", "--json", "--source", "codex", "--source", "agy"])
+        self.assertEqual(after.command, "projects")
+        self.assertTrue(after.json)
+        self.assertEqual(after.source, ["codex", "agy"])
+
+        before = parser.parse_args(["--json", "--no-color", "projects", "--source", "opencode"])
+        self.assertEqual(before.command, "projects")
+        self.assertTrue(before.json)
+        self.assertTrue(before.no_color)
+        self.assertEqual(before.source, ["opencode"])
 
 
 if __name__ == "__main__":

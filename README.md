@@ -15,6 +15,8 @@ It also shows your **GitHub Copilot** account quota.
 ./token_usage.py --days 7
 ./token_usage.py --all
 ./token_usage.py --json > usage.json
+./token_usage.py projects
+./token_usage.py projects --json
 ```
 
 ## Web Dashboard
@@ -39,17 +41,21 @@ It displays the available quota and its next reset, as well as input, output, ca
 
 ## OpenCode Command
 
-This repository includes `.opencode/commands/usage.md`, which adds a project-level `/usage` command to OpenCode. OpenCode discovers it automatically when launched from this repository.
+This repository includes OpenCode project-level commands under `.opencode/commands/`, which OpenCode discovers automatically when launched from this repository.
 
-Quit and restart OpenCode after cloning the repository or adding the command, then run:
+Quit and restart OpenCode after cloning the repository or adding a command, then run:
 
 ```text
 /usage
+/projects
 ```
 
-The command runs `./token_usage.py --days 1 --no-color` and displays the current usage report and available quotas in the conversation. OpenCode does not currently support adding custom persistent blocks to its sidebar.
+- `/usage` runs `./token_usage.py --days 1 --no-color` and displays the current usage report and available quotas in the conversation.
+- `/projects` runs `./token_usage.py projects --no-color` and displays all local projects visible across Codex, Agy, Claude, and OpenCode.
 
-To add the command to another project, copy `.opencode/commands/usage.md` into that project's `.opencode/commands/` directory and adjust the script path in the command if `token_usage.py` is stored elsewhere.
+OpenCode does not currently support adding custom persistent blocks to its sidebar.
+
+To add a command to another project, copy `.opencode/commands/usage.md` (and/or `projects.md`) into that project's `.opencode/commands/` directory and adjust the script path in the command if `token_usage.py` is stored elsewhere.
 
 ## Data Sources
 
@@ -111,6 +117,19 @@ If the current branch is not `main`, replace the last command with `git push ori
 --claude-path PATH    Additional Claude file or directory (repeatable)
 --opencode-path PATH  Additional OpenCode database or JSON path (repeatable)
 --no-live-quota       Skip live quota checks and use available local snapshots
+```
+
+### Commands
+
+```text
+projects              List all projects/workspaces visible across local AI tools
+  --source SOURCE     Filter by source: codex, agy, claude, opencode (repeatable)
+  --json              Structured JSON export
+  --no-color          Output without ANSI colors
+  --codex-path DIR    Alternative Codex sessions directory
+  --agy-path PATH     Additional Agy DB/JSON/JSONL path (repeatable)
+  --claude-path PATH  Additional Claude JSON/JSONL path (repeatable)
+  --opencode-path PATH Additional OpenCode database or JSON path (repeatable)
 ```
 
 ## License

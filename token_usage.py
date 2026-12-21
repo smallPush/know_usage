@@ -21,6 +21,7 @@ from pathlib import Path
 from selectors import DefaultSelector, EVENT_READ
 from time import monotonic
 from typing import Any, Iterable
+from urllib.parse import unquote, urlparse
 
 
 METRICS = ("input", "output", "cached", "reasoning", "total")
@@ -77,6 +78,24 @@ class Quota:
     available_units: float | None = None
     total_units: float | None = None
     window_minutes: int | None = None
+
+
+@dataclass
+class ProjectSighting:
+    source: str
+    path: str
+    session: str | None = None
+    timestamp: datetime | None = None
+
+
+@dataclass
+class ProjectInfo:
+    path: str
+    name: str
+    sources: list[str]
+    sessions: int = 0
+    last_seen: datetime | None = None
+    exists: bool = False
 
 
 def number(value: Any) -> int:
@@ -1340,6 +1359,542 @@ def render(events: list[Usage], all_events: list[Usage], quotas: list[Quota], da
     return "\n".join(out)
 
 
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_FRAC_SECONDS_RE = re.compile(r"(\.\d{6})\d+")
+
+
+def _normalize_project_path(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.startswith("file://"):
+        parsed = urlparse(text)
+        text = unquote(parsed.path)
+        if not text:
+            return None
+    if text.startswith("~"):
+        text = os.path.expanduser(text)
+    if not (text.startswith("/") or _WINDOWS_DRIVE_RE.match(text)):
+        return None
+    return os.path.normpath(text)
+
+
+def _parse_optional_time(value: Any) -> datetime | None:
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    result: datetime | None = None
+    if isinstance(value, (int, float)):
+        if value <= 0:
+            return None
+        seconds = value / 1000 if value > 10_000_000_000 else value
+        try:
+            result = datetime.fromtimestamp(seconds, tz=timezone.utc)
+        except (ValueError, OSError):
+            return None
+    elif isinstance(value, str):
+        raw = value.strip().replace("Z", "+00:00")
+        if not raw:
+            return None
+        raw = _FRAC_SECONDS_RE.sub(r"\1", raw)
+        try:
+            parsed = datetime.fromisoformat(raw)
+            result = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+        except ValueError:
+            return None
+    if result is None or result.year <= 1970:
+        return None
+    return result
+
+
+def _display_path(path: str) -> str:
+    home = str(Path.home())
+    if path == home:
+        return "~"
+    if home != "/" and path.startswith(home + "/"):
+        return "~" + path[len(home):]
+    return path
+
+
+def _open_sqlite_readonly(path: Path) -> sqlite3.Connection:
+    try:
+        return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return sqlite3.connect(str(path))
+
+
+def codex_projects(root: Path) -> tuple[list[ProjectSighting], int, list[str]]:
+    sightings: list[ProjectSighting] = []
+    files = sorted(root.glob("**/*.jsonl")) if root.exists() else []
+    errors: list[str] = []
+    for path in files:
+        session = path.stem
+        paths: set[str] = set()
+        last_stamp: datetime | None = None
+        try:
+            file_mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    if "session_meta" not in line and "turn_context" not in line:
+                        continue
+                    try:
+                        item = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(item, dict):
+                        continue
+                    stamp = _parse_optional_time(item.get("timestamp"))
+                    if stamp and (last_stamp is None or stamp > last_stamp):
+                        last_stamp = stamp
+                    item_type = item.get("type")
+                    payload = item.get("payload")
+                    if not isinstance(payload, dict):
+                        continue
+                    if item_type == "session_meta":
+                        if payload.get("id"):
+                            session = str(payload["id"])
+                        norm = _normalize_project_path(payload.get("cwd"))
+                        if norm:
+                            paths.add(norm)
+                        roots = payload.get("runtime_workspace_roots")
+                        if isinstance(roots, list):
+                            for entry in roots:
+                                norm_root = _normalize_project_path(entry)
+                                if norm_root:
+                                    paths.add(norm_root)
+                    elif item_type == "turn_context":
+                        norm = _normalize_project_path(payload.get("cwd"))
+                        if norm:
+                            paths.add(norm)
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
+            continue
+        effective_stamp = last_stamp or file_mtime
+        for project_path in paths:
+            sightings.append(ProjectSighting("codex", project_path, session, effective_stamp))
+    return sightings, len(files), errors
+
+
+def _extract_agy_paths_from_obj(obj: Any) -> list[str]:
+    found: list[str] = []
+    if not isinstance(obj, dict):
+        return found
+    for key in ("workspace", "cwd"):
+        norm = _normalize_project_path(obj.get(key))
+        if norm:
+            found.append(norm)
+    for key in ("workspace_uris", "workspaces"):
+        val = obj.get(key)
+        if isinstance(val, str):
+            val_stripped = val.strip()
+            if val_stripped.startswith("["):
+                try:
+                    parsed = json.loads(val_stripped)
+                    if isinstance(parsed, list):
+                        for item in parsed:
+                            norm = _normalize_project_path(item)
+                            if norm:
+                                found.append(norm)
+                        continue
+                except json.JSONDecodeError:
+                    pass
+            norm = _normalize_project_path(val_stripped)
+            if norm:
+                found.append(norm)
+        elif isinstance(val, list):
+            for item in val:
+                norm = _normalize_project_path(item)
+                if norm:
+                    found.append(norm)
+    return found
+
+
+def agy_projects(roots: Iterable[Path]) -> tuple[list[ProjectSighting], int, list[str]]:
+    sightings: list[ProjectSighting] = []
+    errors: list[str] = []
+    db_exts = {".db", ".sqlite", ".sqlite3"}
+    explicit_files: set[Path] = set()
+    for root in roots:
+        resolved = root.expanduser().resolve() if isinstance(root, Path) else Path(root).expanduser().resolve()
+        if resolved.is_file():
+            explicit_files.add(resolved)
+    all_candidates = candidate_agy_files(
+        roots,
+        allowed=db_exts | {".jsonl", ".json"},
+        extra_ignore_dirs={"conversations", "brain", "cache", "media_cas", "log", "annotations"},
+    )
+    candidates = [
+        path for path in all_candidates
+        if path.suffix.lower() in db_exts or path.name == "history.jsonl" or path in explicit_files
+    ]
+    for path in candidates:
+        suffix = path.suffix.lower()
+        if suffix in db_exts:
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = _open_sqlite_readonly(path)
+                cursor = conn.cursor()
+                tables = {
+                    row[0]
+                    for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                    if isinstance(row[0], str)
+                }
+                if "conversation_summaries" not in tables:
+                    continue
+                columns = {row[1] for row in cursor.execute("PRAGMA table_info(conversation_summaries)")}
+                if "workspace_uris" not in columns:
+                    continue
+                id_col = "conversation_id" if "conversation_id" in columns else "NULL"
+                time_col = "last_modified_time" if "last_modified_time" in columns else "NULL"
+                for conv_id, raw_uris, raw_time in cursor.execute(
+                    f"SELECT {id_col}, workspace_uris, {time_col} FROM conversation_summaries"
+                ):
+                    stamp = _parse_optional_time(raw_time)
+                    session = str(conv_id) if conv_id else None
+                    for project_path in _extract_agy_paths_from_obj({"workspace_uris": raw_uris}):
+                        sightings.append(ProjectSighting("agy", project_path, session, stamp))
+            except (sqlite3.Error, OSError) as exc:
+                errors.append(f"{path}: {exc}")
+            finally:
+                if conn is not None:
+                    conn.close()
+            continue
+
+        try:
+            file_mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
+            continue
+
+        if suffix == ".json":
+            try:
+                data = json.loads(content)
+            except json.JSONDecodeError:
+                continue
+            items = data if isinstance(data, list) else [data]
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                stamp = _parse_optional_time(
+                    next((item.get(k) for k in ("timestamp", "created_at", "createdAt", "time") if item.get(k) is not None), None)
+                ) or file_mtime
+                session = next(
+                    (str(item[k]) for k in ("session_id", "sessionId", "sessionID", "conversation_id", "conversationId") if item.get(k)),
+                    None,
+                )
+                for project_path in _extract_agy_paths_from_obj(item):
+                    sightings.append(ProjectSighting("agy", project_path, session, stamp))
+            continue
+
+        for line in content.splitlines():
+            for item in json_values(line):
+                if not isinstance(item, dict):
+                    continue
+                found_paths = _extract_agy_paths_from_obj(item)
+                if not found_paths:
+                    continue
+                stamp = _parse_optional_time(
+                    next((item.get(k) for k in ("timestamp", "created_at", "createdAt", "time") if item.get(k) is not None), None)
+                ) or file_mtime
+                session = next(
+                    (str(item[k]) for k in ("session_id", "sessionId", "sessionID", "conversation_id", "conversationId") if item.get(k)),
+                    None,
+                )
+                for project_path in found_paths:
+                    sightings.append(ProjectSighting("agy", project_path, session, stamp))
+    return sightings, len(candidates), errors
+
+
+def claude_projects(roots: Iterable[Path]) -> tuple[list[ProjectSighting], int, list[str]]:
+    sightings: list[ProjectSighting] = []
+    skip_names = {".credentials.json", "settings.json", "settings.local.json", "config.json"}
+    files = [
+        path for path in candidate_agy_files(roots, allowed={".jsonl", ".json", ".ndjson"})
+        if path.name not in skip_names
+    ]
+    errors: list[str] = []
+    for path in files:
+        session = path.stem
+        paths: set[str] = set()
+        last_stamp: datetime | None = None
+        try:
+            file_mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
+            continue
+
+        items: list[Any] = []
+        if path.suffix.lower() == ".json":
+            try:
+                parsed = json.loads(content)
+                items = parsed if isinstance(parsed, list) else [parsed]
+            except json.JSONDecodeError:
+                items = []
+        else:
+            for line in content.splitlines():
+                if not line.strip():
+                    continue
+                if "cwd" not in line and "project" not in line and "sessionId" not in line and "session_id" not in line and "timestamp" not in line:
+                    continue
+                items.extend(json_values(line))
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            found_session = item.get("sessionId") or item.get("session_id") or item.get("sessionID")
+            if found_session and isinstance(found_session, str):
+                session = found_session
+            stamp = _parse_optional_time(
+                next((item.get(k) for k in ("timestamp", "created_at", "createdAt", "time") if item.get(k) is not None), None)
+            )
+            if stamp and (last_stamp is None or stamp > last_stamp):
+                last_stamp = stamp
+            for key in ("cwd", "project", "projectPath"):
+                norm = _normalize_project_path(item.get(key))
+                if norm:
+                    paths.add(norm)
+
+        effective_stamp = last_stamp or file_mtime
+        if paths:
+            for project_path in paths:
+                sightings.append(ProjectSighting("claude", project_path, session, effective_stamp))
+        elif path.parent.parent.name == "projects" and path.parent.name:
+            sightings.append(ProjectSighting("claude", path.parent.name, session, effective_stamp))
+    return sightings, len(files), errors
+
+
+def opencode_projects(roots: Iterable[Path]) -> tuple[list[ProjectSighting], int, list[str]]:
+    sightings: list[ProjectSighting] = []
+    ignore_dirs = {"part", "parts", "message", "session_diff", "todo", "snapshot", "commands", "skills", "plugins"}
+    skip_names = {"opencode.json", "opencode.jsonc", "auth.json", "package.json", "package-lock.json", "bun.lockb", "config.json"}
+    db_exts = {".db", ".sqlite", ".sqlite3"}
+    candidates = [
+        path for path in candidate_agy_files(roots, allowed=db_exts | {".json"}, extra_ignore_dirs=ignore_dirs)
+        if path.name not in skip_names
+    ]
+    errors: list[str] = []
+    for path in candidates:
+        if path.suffix.lower() in db_exts:
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = _open_sqlite_readonly(path)
+                cursor = conn.cursor()
+                tables = {
+                    row[0]
+                    for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                    if isinstance(row[0], str)
+                }
+                if "project" in tables:
+                    cols = {row[1] for row in cursor.execute("PRAGMA table_info(project)")}
+                    if "worktree" in cols:
+                        t_cols = [c for c in ("time_active", "time_updated", "time_created") if c in cols]
+                        select_times = ", ".join(t_cols) if t_cols else "NULL"
+                        for row in cursor.execute(f"SELECT worktree, {select_times} FROM project"):
+                            norm = _normalize_project_path(row[0])
+                            if not norm:
+                                continue
+                            stamp = next((s for val in row[1:] if (s := _parse_optional_time(val)) is not None), None)
+                            sightings.append(ProjectSighting("opencode", norm, None, stamp))
+                if "project_directory" in tables:
+                    cols = {row[1] for row in cursor.execute("PRAGMA table_info(project_directory)")}
+                    if "directory" in cols:
+                        t_col = "time_created" if "time_created" in cols else "NULL"
+                        for directory, raw_time in cursor.execute(f"SELECT directory, {t_col} FROM project_directory"):
+                            norm = _normalize_project_path(directory)
+                            if norm:
+                                sightings.append(ProjectSighting("opencode", norm, None, _parse_optional_time(raw_time)))
+                for table in ("session", "session_v2"):
+                    if table not in tables:
+                        continue
+                    cols = {row[1] for row in cursor.execute(f"PRAGMA table_info({table})")}
+                    path_cols = [c for c in ("directory", "path") if c in cols]
+                    if not path_cols:
+                        continue
+                    id_col = "id" if "id" in cols else "NULL"
+                    t_cols = [c for c in ("time_updated", "time_created") if c in cols]
+                    select_cols = [id_col, *path_cols, *(t_cols or ["NULL"])]
+                    for row in cursor.execute(f"SELECT {', '.join(select_cols)} FROM {table}"):
+                        row_id = str(row[0]) if row[0] else None
+                        path_vals = row[1:1 + len(path_cols)]
+                        time_vals = row[1 + len(path_cols):]
+                        stamp = next((s for val in time_vals if (s := _parse_optional_time(val)) is not None), None)
+                        for pval in path_vals:
+                            norm = _normalize_project_path(pval)
+                            if norm:
+                                sightings.append(ProjectSighting("opencode", norm, row_id, stamp))
+            except (sqlite3.Error, OSError) as exc:
+                errors.append(f"{path}: {exc}")
+            finally:
+                if conn is not None:
+                    conn.close()
+            continue
+
+        try:
+            file_mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError) as exc:
+            if isinstance(exc, OSError):
+                errors.append(f"{path}: {exc}")
+            continue
+        if not isinstance(data, dict):
+            continue
+        time_obj = data.get("time") if isinstance(data.get("time"), dict) else {}
+        stamp = next(
+            (
+                parsed
+                for raw_val in (
+                    time_obj.get("updated"),
+                    time_obj.get("active"),
+                    time_obj.get("created"),
+                    data.get("time_updated"),
+                    data.get("time_active"),
+                    data.get("time_created"),
+                    data.get("timestamp"),
+                    data.get("created_at"),
+                )
+                if (parsed := _parse_optional_time(raw_val)) is not None
+            ),
+            file_mtime,
+        )
+        session_id = data.get("sessionID") or data.get("session_id") or data.get("sessionId")
+        if not session_id:
+            raw_id = data.get("id")
+            if isinstance(raw_id, str) and ("session" in path.parts or raw_id.startswith("ses")):
+                session_id = raw_id
+        session = str(session_id) if session_id else None
+        for key in ("worktree", "directory", "cwd", "path"):
+            val = data.get(key)
+            if isinstance(val, str):
+                norm = _normalize_project_path(val)
+                if norm:
+                    sightings.append(ProjectSighting("opencode", norm, session, stamp))
+    return sightings, len(candidates), errors
+
+
+def aggregate_projects(
+    sightings: Iterable[ProjectSighting],
+    source_filter: Iterable[str] | None = None,
+) -> list[ProjectInfo]:
+    allowed = set(source_filter) if source_filter else None
+    grouped: dict[str, dict[str, Any]] = {}
+    for sighting in sightings:
+        if allowed is not None and sighting.source not in allowed:
+            continue
+        entry = grouped.setdefault(
+            sighting.path,
+            {"sources": set(), "sessions": set(), "last_seen": None},
+        )
+        entry["sources"].add(sighting.source)
+        if sighting.session:
+            entry["sessions"].add((sighting.source, sighting.session))
+        if sighting.timestamp is not None and sighting.timestamp.year > 1970:
+            if entry["last_seen"] is None or sighting.timestamp > entry["last_seen"]:
+                entry["last_seen"] = sighting.timestamp
+
+    projects: list[ProjectInfo] = []
+    for project_path, data in grouped.items():
+        ordered_sources = [src for src in SOURCES if src in data["sources"]]
+        extra_sources = sorted(data["sources"] - set(SOURCES))
+        exists = False
+        try:
+            exists = Path(project_path).exists()
+        except OSError:
+            exists = False
+        projects.append(
+            ProjectInfo(
+                path=project_path,
+                name=Path(project_path).name or project_path,
+                sources=[*ordered_sources, *extra_sources],
+                sessions=len(data["sessions"]),
+                last_seen=data["last_seen"],
+                exists=exists,
+            )
+        )
+    projects.sort(key=lambda p: (-(p.last_seen.timestamp()) if p.last_seen else float("inf"), p.path.lower()))
+    return projects
+
+
+def projects_payload(projects: list[ProjectInfo], scanned: dict[str, int], warnings: list[str]) -> dict[str, Any]:
+    return {
+        "generated_at": datetime.now().astimezone().isoformat(),
+        "total_projects": len(projects),
+        "by_source": {src: sum(1 for p in projects if src in p.sources) for src in SOURCES},
+        "sources": {
+            "codex_files": scanned.get("codex", 0),
+            "agy_files": scanned.get("agy", 0),
+            "claude_files": scanned.get("claude", 0),
+            "opencode_files": scanned.get("opencode", 0),
+        },
+        "projects": [
+            {
+                "path": p.path,
+                "name": p.name,
+                "sources": p.sources,
+                "sessions": p.sessions,
+                "last_seen": p.last_seen.isoformat() if p.last_seen else None,
+                "exists": p.exists,
+            }
+            for p in projects
+        ],
+        "warnings": warnings,
+    }
+
+
+def render_projects(projects: list[ProjectInfo], scanned: dict[str, int], theme: Theme, now: datetime | None = None) -> str:
+    now_local = (now or datetime.now().astimezone()).astimezone()
+    width = max(72, min(108, shutil.get_terminal_size((96, 24)).columns))
+    line = "─" * width
+    title = theme.paint("TOKEN PULSE", theme.bold + theme.codex)
+    counts = [
+        f"{src} {sum(1 for p in projects if src in p.sources)}"
+        for src in SOURCES
+        if any(src in p.sources for p in projects)
+    ]
+    summary = f"{len(projects)} {'project' if len(projects) == 1 else 'projects'}"
+    if counts:
+        summary += f"  ·  {'  ·  '.join(counts)}"
+    out = [
+        "",
+        f"  {title}  {theme.paint('visible projects', theme.muted)}",
+        f"  {theme.paint(summary, theme.dim)}",
+        line,
+    ]
+    if not projects:
+        out.append(f"  {theme.paint('No visible projects found.', theme.muted)}")
+    else:
+        for project in projects:
+            shown_path = _display_path(project.path)
+            path_label = theme.paint(shown_path, theme.bold) if project.exists else theme.paint(shown_path, theme.muted)
+            missing = f" {theme.paint('(missing)', theme.dim)}" if not project.exists else ""
+            badges = " ".join(theme.paint(src, theme.source_color(src)) for src in project.sources)
+            sess_label = (
+                f"{project.sessions} {'session' if project.sessions == 1 else 'sessions'}"
+                if project.sessions > 0
+                else "—"
+            )
+            seen_label = format_age(project.last_seen.astimezone(), now_local) if project.last_seen else "—"
+            meta = f"{badges}  {theme.paint(sess_label, theme.dim)}  {theme.paint(seen_label, theme.muted)}"
+            full_line = f"  {path_label}{missing}"
+            meta_len = visible_len(meta)
+            if visible_len(full_line) + 2 + meta_len <= width:
+                gap = max(2, width - visible_len(full_line) - meta_len)
+                out.append(f"{full_line}{' ' * gap}{meta}")
+            else:
+                out.append(full_line)
+                out.append(f"    {meta}")
+    sources_line = (
+        f"Sources: {scanned.get('codex', 0)} Codex sessions · "
+        f"{scanned.get('agy', 0)} Agy files · "
+        f"{scanned.get('claude', 0)} Claude files · "
+        f"{scanned.get('opencode', 0)} OpenCode files · local metadata"
+    )
+    out += [line, f"  {theme.paint(sources_line, theme.dim)}", ""]
+    return "\n".join(out)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Local Codex, Agy, Claude, and OpenCode token dashboard")
     parser.add_argument("--days", type=int, default=30, help="visible period (default: 30)")
@@ -1351,11 +1906,36 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--claude-path", type=Path, action="append", default=[], help="additional Claude JSON/JSONL path")
     parser.add_argument("--opencode-path", type=Path, action="append", default=[], help="additional OpenCode database or JSON path")
     parser.add_argument("--no-live-quota", action="store_true", help="use stored quota snapshots instead of retrieving current quotas")
+    subparsers = parser.add_subparsers(dest="command")
+    projects_parser = subparsers.add_parser("projects", help="list all projects visible across local AI tools")
+    projects_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output projects as JSON")
+    projects_parser.add_argument("--no-color", action="store_true", default=argparse.SUPPRESS, help="disable ANSI colors")
+    projects_parser.add_argument("--source", choices=SOURCES, action="append", default=None, help="filter by tool source (repeatable)")
+    projects_parser.add_argument("--codex-path", type=Path, default=argparse.SUPPRESS, help="alternative Codex sessions directory")
+    projects_parser.add_argument("--agy-path", type=Path, action="append", default=argparse.SUPPRESS, help="additional Agy DB/JSON/JSONL path")
+    projects_parser.add_argument("--claude-path", type=Path, action="append", default=argparse.SUPPRESS, help="additional Claude JSON/JSONL path")
+    projects_parser.add_argument("--opencode-path", type=Path, action="append", default=argparse.SUPPRESS, help="additional OpenCode database or JSON path")
     return parser
 
 
 def main() -> int:
     args = build_parser().parse_args()
+    if args.command == "projects":
+        codex_s, codex_files, codex_errors = codex_projects(args.codex_path)
+        agy_s, agy_files, agy_errors = agy_projects([*DEFAULT_AGY_PATHS, *args.agy_path])
+        claude_s, claude_files, claude_errors = claude_projects([*DEFAULT_CLAUDE_PATHS, *args.claude_path])
+        opencode_s, opencode_files, opencode_errors = opencode_projects([*DEFAULT_OPENCODE_PATHS, *args.opencode_path])
+        scanned = {"codex": codex_files, "agy": agy_files, "claude": claude_files, "opencode": opencode_files}
+        file_errors = [*codex_errors, *agy_errors, *claude_errors, *opencode_errors]
+        projects = aggregate_projects([*codex_s, *agy_s, *claude_s, *opencode_s], source_filter=args.source)
+        if args.json:
+            print(json.dumps(projects_payload(projects, scanned, file_errors), ensure_ascii=False, indent=2))
+            return 0
+        color = not args.no_color and (sys.stdout.isatty() or os.environ.get("FORCE_COLOR") == "1") and os.environ.get("NO_COLOR") is None
+        print(render_projects(projects, scanned, Theme(color)))
+        if file_errors:
+            print(f"Warning: could not read {len(file_errors)} files.", file=sys.stderr)
+        return 0
     if args.days < 1:
         print("--days must be greater than zero", file=sys.stderr)
         return 2
